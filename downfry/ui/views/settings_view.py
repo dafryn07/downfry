@@ -1,33 +1,38 @@
+import subprocess
 from pathlib import Path
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QThread, Qt, pyqtSignal
+from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
-    QHBoxLayout,
     QFileDialog,
-    QScrollArea,
     QFrame,
+    QHBoxLayout,
+    QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
 )
 from qfluentwidgets import (
-    TitleLabel,
-    SubtitleLabel,
+    BreadcrumbBar,
     CaptionLabel,
     CardWidget,
-    LineEdit,
-    PushButton,
     ComboBox,
-    SwitchButton,
-    MessageBox,
+    FluentIcon as FIF,
+    IconWidget,
     InfoBar,
     InfoBarPosition,
-    setTheme,
+    LineEdit,
+    MessageBox,
+    PushButton,
+    SubtitleLabel,
+    SwitchButton,
     Theme,
-    FluentIcon as FIF,
+    setFont,
+    setTheme,
 )
 import yt_dlp
-import subprocess
 from downfry import __version__
 from downfry.config import config_manager
+from downfry.core.filename_template import DEFAULT_FILENAME_TEMPLATE
 from downfry.ui.components.filename_template_editor import FilenameTemplateEditor
 from downfry.utils.formatting import open_in_explorer
 from downfry.utils.logging_setup import get_logs_dir
@@ -41,7 +46,7 @@ class UpdateYtDlpThread(QThread):
         if getattr(sys, "frozen", False):
             self.finished_signal.emit(
                 False,
-                "En la versión ejecutable empaquetada, el motor yt-dlp viene integrado. Para actualizar, descarga la última versión de Downfry."
+                "En la versión ejecutable empaquetada, el motor yt-dlp viene integrado. Para actualizar, descarga la última versión de Downfry.",
             )
             return
 
@@ -60,8 +65,41 @@ class UpdateYtDlpThread(QThread):
             self.finished_signal.emit(False, str(e))
 
 
+class _SettingsNavCard(CardWidget):
+    """Tarjeta navegable estilo Configuración de Windows 11 con icono y flecha derecha."""
+
+    def __init__(self, icon, title: str, description: str, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(14)
+
+        self.icon_widget = IconWidget(icon, self)
+        self.icon_widget.setFixedSize(20, 20)
+        layout.addWidget(self.icon_widget)
+
+        text_layout = QVBoxLayout()
+        text_layout.setSpacing(2)
+        self.title_label = SubtitleLabel(title, self)
+        self.desc_label = CaptionLabel(description, self)
+        self.desc_label.setStyleSheet("color: #888888;")
+        self.desc_label.setWordWrap(True)
+        text_layout.addWidget(self.title_label)
+        text_layout.addWidget(self.desc_label)
+        layout.addLayout(text_layout, stretch=1)
+
+        self.chevron_widget = IconWidget(FIF.CHEVRON_RIGHT, self)
+        self.chevron_widget.setFixedSize(14, 14)
+        layout.addWidget(self.chevron_widget)
+
+    def set_description(self, text: str):
+        self.desc_label.setText(text)
+
+
 class SettingsView(QWidget):
-    """Vista de configuración general de Downfry."""
+    """Vista de configuración estilo Windows 11 con navegación por migas de pan (BreadcrumbBar)."""
 
     trash_emptied = pyqtSignal()
 
@@ -71,11 +109,9 @@ class SettingsView(QWidget):
         self.update_thread = None
         self._init_ui()
 
-    def _init_ui(self):
-        outer_layout = QVBoxLayout(self)
-        outer_layout.setContentsMargins(0, 0, 0, 0)
-
-        scroll = QScrollArea(self)
+    @staticmethod
+    def _wrap_in_scroll(parent_widget: QWidget) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
+        scroll = QScrollArea(parent_widget)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -83,42 +119,67 @@ class SettingsView(QWidget):
         container = QWidget(scroll)
         container.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(30, 24, 30, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(30, 8, 30, 24)
+        layout.setSpacing(14)
+        scroll.setWidget(container)
+        return scroll, container, layout
 
-        # 1. Cabecera
-        header = TitleLabel("Configuración", container)
-        layout.addWidget(header)
+    def _init_ui(self):
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
 
-        # 2. Carpeta de descargas por defecto
-        dir_card = CardWidget(self)
-        dc_layout = QVBoxLayout(dir_card)
-        dc_layout.setContentsMargins(16, 14, 16, 14)
-        dc_layout.setSpacing(8)
+        # Cabecera fija con BreadcrumbBar estilo Windows 11
+        header_box = QWidget(self)
+        header_box.setStyleSheet("background: transparent;")
+        hb_layout = QHBoxLayout(header_box)
+        hb_layout.setContentsMargins(30, 22, 30, 10)
+        hb_layout.setSpacing(8)
 
-        dc_title = SubtitleLabel("Carpeta de descargas predeterminada", dir_card)
-        dc_desc = CaptionLabel("Ubicación en tu disco donde se guardarán los videos, playlists y canales.", dir_card)
-        dc_desc.setStyleSheet("color: #888888;")
-        dc_layout.addWidget(dc_title)
-        dc_layout.addWidget(dc_desc)
+        self.breadcrumb = BreadcrumbBar(header_box)
+        setFont(self.breadcrumb, 24, QFont.Weight.DemiBold)
+        self.breadcrumb.addItem("root", "Configuración")
+        self.breadcrumb.currentItemChanged.connect(self._on_breadcrumb_changed)
+        hb_layout.addWidget(self.breadcrumb, stretch=1)
 
-        path_box = QHBoxLayout()
-        self.dir_input = LineEdit(dir_card)
-        self.dir_input.setText(config_manager.get("download_dir", str(Path.home() / "Downloads" / "Downfry")))
-        self.dir_input.setReadOnly(True)
+        outer_layout.addWidget(header_box)
 
-        self.browse_btn = PushButton(FIF.FOLDER, "Examinar...", dir_card)
-        self.browse_btn.setMinimumWidth(130)
-        self.browse_btn.clicked.connect(self._on_browse_folder)
+        # Stack de subpáginas
+        self.pages_stack = QStackedWidget(self)
+        outer_layout.addWidget(self.pages_stack, stretch=1)
 
-        path_box.addWidget(self.dir_input, stretch=1)
-        path_box.addWidget(self.browse_btn)
-        dc_layout.addLayout(path_box)
+        self._init_root_page()
+        self._init_downloads_page()
+        self._init_naming_page()
 
-        layout.addWidget(dir_card)
+        self.pages_stack.setCurrentWidget(self.root_page)
+
+    def _init_root_page(self):
+        self.root_page, container, layout = self._wrap_in_scroll(self.pages_stack)
+
+        # 1. Descargas (subpágina)
+        self.downloads_nav_card = _SettingsNavCard(
+            FIF.DOWNLOAD,
+            "Descargas",
+            "Carpeta de descargas, aviso de duplicados, límite de velocidad, descargas simultáneas y fecha de archivos",
+            container,
+        )
+        self.downloads_nav_card.clicked.connect(lambda: self.navigate_to("downloads"))
+        layout.addWidget(self.downloads_nav_card)
+
+        # 2. Formato de nombres (subpágina)
+        current_tpl = config_manager.get("filename_template", DEFAULT_FILENAME_TEMPLATE)
+        self.naming_nav_card = _SettingsNavCard(
+            FIF.EDIT,
+            "Formato de nombres",
+            f"Editar formato de nombres de archivo  •  Actual: {current_tpl}",
+            container,
+        )
+        self.naming_nav_card.clicked.connect(lambda: self.navigate_to("naming"))
+        layout.addWidget(self.naming_nav_card)
 
         # 3. Tema de la aplicación
-        theme_card = CardWidget(self)
+        theme_card = CardWidget(container)
         tc_layout = QHBoxLayout(theme_card)
         tc_layout.setContentsMargins(16, 14, 16, 14)
 
@@ -133,7 +194,7 @@ class SettingsView(QWidget):
         self.theme_combo = ComboBox(theme_card)
         self.theme_combo.addItem("Tema Claro", userData="Light")
         self.theme_combo.addItem("Tema Oscuro", userData="Dark")
-        self.theme_combo.addItem("Sincronizar con Windows (Auto)", userData="Auto")
+        self.theme_combo.addItem("Sincronizar con Windows", userData="Auto")
 
         saved_theme = config_manager.get("theme", "Auto")
         if saved_theme == "Dark":
@@ -145,91 +206,10 @@ class SettingsView(QWidget):
 
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         tc_layout.addWidget(self.theme_combo)
-
         layout.addWidget(theme_card)
 
-        # 4. Detección de duplicados
-        dup_card = CardWidget(self)
-        du_layout = QHBoxLayout(dup_card)
-        du_layout.setContentsMargins(16, 14, 16, 14)
-
-        du_info = QVBoxLayout()
-        du_title = SubtitleLabel("Aviso de videos duplicados", dup_card)
-        du_desc = CaptionLabel(
-            "Preguntar antes de volver a descargar un video individual que ya existe en el disco o en el historial.",
-            dup_card,
-        )
-        du_desc.setStyleSheet("color: #888888;")
-        du_info.addWidget(du_title)
-        du_info.addWidget(du_desc)
-        du_layout.addLayout(du_info, stretch=1)
-
-        self.dup_switch = SwitchButton(dup_card)
-        self.dup_switch.setOnText("Activado")
-        self.dup_switch.setOffText("Desactivado")
-        self.dup_switch.setChecked(config_manager.get("check_duplicates", True))
-        self.dup_switch.checkedChanged.connect(self._on_check_duplicates_changed)
-        du_layout.addWidget(self.dup_switch)
-
-        layout.addWidget(dup_card)
-
-        # Metadatos y Organización de Archivos
-        meta_card = CardWidget(self)
-        mc_layout = QVBoxLayout(meta_card)
-        mc_layout.setContentsMargins(16, 14, 16, 14)
-        mc_layout.setSpacing(12)
-
-        # Capítulos y Metadatos
-        m1_layout = QHBoxLayout()
-        m1_info = QVBoxLayout()
-        m1_title = SubtitleLabel("Incrustar capítulos y metadatos (Creador, Fecha, Descripción)", meta_card)
-        m1_desc = CaptionLabel(
-            "Escribe en el archivo multimedia el autor/canal, fecha, etiquetas y capítulos interactivos para VLC y reproductores.",
-            meta_card,
-        )
-        m1_desc.setStyleSheet("color: #888888;")
-        m1_info.addWidget(m1_title)
-        m1_info.addWidget(m1_desc)
-        m1_layout.addLayout(m1_info, stretch=1)
-
-        self.meta_switch = SwitchButton(meta_card)
-        self.meta_switch.setOnText("Activado")
-        self.meta_switch.setOffText("Desactivado")
-        self.meta_switch.setChecked(config_manager.get("embed_metadata", True) and config_manager.get("embed_chapters", True))
-        self.meta_switch.checkedChanged.connect(self._on_embed_metadata_changed)
-        m1_layout.addWidget(self.meta_switch)
-        mc_layout.addLayout(m1_layout)
-
-        # Fecha de Publicación en Sistema de Archivos
-        m2_layout = QHBoxLayout()
-        m2_info = QVBoxLayout()
-        m2_title = SubtitleLabel("Usar fecha de publicación como Fecha de Creación del archivo", meta_card)
-        m2_desc = CaptionLabel(
-            "Fija la Fecha de Creación y Modificación en Windows (NTFS) y Linux con la fecha exacta en que el video se publicó en YouTube.",
-            meta_card,
-        )
-        m2_desc.setStyleSheet("color: #888888;")
-        m2_info.addWidget(m2_title)
-        m2_info.addWidget(m2_desc)
-        m2_layout.addLayout(m2_info, stretch=1)
-
-        self.pub_date_switch = SwitchButton(meta_card)
-        self.pub_date_switch.setOnText("Activado")
-        self.pub_date_switch.setOffText("Desactivado")
-        self.pub_date_switch.setChecked(config_manager.get("preserve_publish_date", True))
-        self.pub_date_switch.checkedChanged.connect(self._on_preserve_publish_date_changed)
-        m2_layout.addWidget(self.pub_date_switch)
-        mc_layout.addLayout(m2_layout)
-
-        layout.addWidget(meta_card)
-
-        # Formato personalizable de nombres de archivo
-        self.template_editor = FilenameTemplateEditor(container)
-        self.template_editor.template_changed.connect(self._on_filename_template_changed)
-        layout.addWidget(self.template_editor)
-
-        # 5. Papelera de reciclaje y retención
-        recycle_card = CardWidget(self)
+        # 4. Papelera de reciclaje y retención
+        recycle_card = CardWidget(container)
         rc_layout = QVBoxLayout(recycle_card)
         rc_layout.setContentsMargins(16, 14, 16, 14)
         rc_layout.setSpacing(12)
@@ -249,11 +229,11 @@ class SettingsView(QWidget):
         self.retention_combo = ComboBox(recycle_card)
         self.retention_combo.addItem("24 horas", userData="24h")
         self.retention_combo.addItem("3 días", userData="3d")
-        self.retention_combo.addItem("1 semana (7 días)", userData="7d")
-        self.retention_combo.addItem("2 semanas (14 días)", userData="14d")
-        self.retention_combo.addItem("1 mes (30 días)", userData="30d")
-        self.retention_combo.addItem("2 meses (60 días)", userData="60d")
-        self.retention_combo.addItem("3 meses (90 días)", userData="90d")
+        self.retention_combo.addItem("1 semana", userData="7d")
+        self.retention_combo.addItem("2 semanas", userData="14d")
+        self.retention_combo.addItem("1 mes", userData="30d")
+        self.retention_combo.addItem("2 meses", userData="60d")
+        self.retention_combo.addItem("3 meses", userData="90d")
         self.retention_combo.addItem("Nunca eliminar automáticamente", userData="never")
 
         saved_retention = config_manager.get("recycle_bin_retention", "7d")
@@ -270,7 +250,10 @@ class SettingsView(QWidget):
         rc_bot = QHBoxLayout()
         from downfry.core.recycle_bin import RecycleBinManager
         count, size_str = RecycleBinManager.get_trash_stats()
-        self.trash_stats_label = CaptionLabel(f"Estado actual: {count} archivos ({size_str}) en la papelera.", recycle_card)
+        self.trash_stats_label = CaptionLabel(
+            f"Estado actual: {count} archivos  •  {size_str} en la papelera.",
+            recycle_card,
+        )
         self.trash_stats_label.setStyleSheet("color: #888888;")
         self.empty_trash_btn = PushButton(FIF.DELETE, "Vaciar papelera ahora", recycle_card)
         self.empty_trash_btn.setMinimumWidth(180)
@@ -279,81 +262,10 @@ class SettingsView(QWidget):
         rc_bot.addWidget(self.trash_stats_label, stretch=1)
         rc_bot.addWidget(self.empty_trash_btn)
         rc_layout.addLayout(rc_bot)
-
         layout.addWidget(recycle_card)
 
-        # Límite de velocidad de descarga
-        speed_card = CardWidget(container)
-        sc_layout = QHBoxLayout(speed_card)
-        sc_layout.setContentsMargins(16, 14, 16, 14)
-
-        sc_info = QVBoxLayout()
-        sc_title = SubtitleLabel("Límite de velocidad de descarga", speed_card)
-        sc_desc = CaptionLabel(
-            "Limita la tasa de transferencia por video para no saturar tu conexión (deja en 0 para velocidad ilimitada).",
-            speed_card,
-        )
-        sc_desc.setStyleSheet("color: #888888;")
-        sc_info.addWidget(sc_title)
-        sc_info.addWidget(sc_desc)
-        sc_layout.addLayout(sc_info, stretch=1)
-
-        speed_box = QHBoxLayout()
-        self.speed_input = LineEdit(speed_card)
-        self.speed_input.setPlaceholderText("0 (Sin límite)")
-        self.speed_input.setFixedWidth(120)
-        curr_spd = config_manager.get("speed_limit_value", 0)
-        self.speed_input.setText(str(curr_spd) if curr_spd else "")
-        self.speed_input.editingFinished.connect(self._on_speed_limit_finished)
-
-        self.speed_unit_combo = ComboBox(speed_card)
-        self.speed_unit_combo.setFixedWidth(100)
-        for u in ["KB/s", "MB/s", "KiB/s", "MiB/s"]:
-            self.speed_unit_combo.addItem(u, userData=u)
-        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
-        idx_u = self.speed_unit_combo.findData(curr_unit)
-        if idx_u >= 0:
-            self.speed_unit_combo.setCurrentIndex(idx_u)
-        self.speed_unit_combo.currentIndexChanged.connect(self._on_speed_unit_changed)
-
-        speed_box.addWidget(self.speed_input)
-        speed_box.addWidget(self.speed_unit_combo)
-        sc_layout.addLayout(speed_box)
-
-        layout.addWidget(speed_card)
-
-        # Descargas simultáneas máximas
-        conc_card = CardWidget(container)
-        cc_layout = QHBoxLayout(conc_card)
-        cc_layout.setContentsMargins(16, 14, 16, 14)
-
-        cc_info = QVBoxLayout()
-        cc_title = SubtitleLabel("Descargas simultáneas máximas", conc_card)
-        cc_desc = CaptionLabel(
-            "Controla cuántas descargas corren a la vez en la cola (1 = secuencial recomendado para evitar bloqueos).",
-            conc_card,
-        )
-        cc_desc.setStyleSheet("color: #888888;")
-        cc_info.addWidget(cc_title)
-        cc_info.addWidget(cc_desc)
-        cc_layout.addLayout(cc_info, stretch=1)
-
-        self.concurrent_combo = ComboBox(conc_card)
-        self.concurrent_combo.setFixedWidth(160)
-        self.concurrent_combo.addItem("1 (Secuencial)", userData=1)
-        for n in (2, 3, 4, 5):
-            self.concurrent_combo.addItem(f"{n} simultáneas", userData=n)
-        curr_conc = int(config_manager.get("max_concurrent_downloads", 1) or 1)
-        idx_c = self.concurrent_combo.findData(max(1, min(5, curr_conc)))
-        if idx_c >= 0:
-            self.concurrent_combo.setCurrentIndex(idx_c)
-        self.concurrent_combo.currentIndexChanged.connect(self._on_concurrent_changed)
-        cc_layout.addWidget(self.concurrent_combo)
-
-        layout.addWidget(conc_card)
-
         # 5. Motor yt-dlp, Logs y Actualizador
-        ytdlp_card = CardWidget(self)
+        ytdlp_card = CardWidget(container)
         yd_layout = QHBoxLayout(ytdlp_card)
         yd_layout.setContentsMargins(16, 14, 16, 14)
 
@@ -382,18 +294,194 @@ class SettingsView(QWidget):
         layout.addWidget(ytdlp_card)
         layout.addStretch()
 
-        scroll.setWidget(container)
-        outer_layout.addWidget(scroll)
+        self.pages_stack.addWidget(self.root_page)
+
+    def _init_downloads_page(self):
+        self.downloads_page, container, layout = self._wrap_in_scroll(self.pages_stack)
+
+        # 1. Carpeta de descargas
+        dir_card = CardWidget(container)
+        dc_layout = QVBoxLayout(dir_card)
+        dc_layout.setContentsMargins(16, 14, 16, 14)
+        dc_layout.setSpacing(8)
+
+        self.dir_title_label = SubtitleLabel("Carpeta de descargas", dir_card)
+        dc_desc = CaptionLabel("Ubicación en tu disco donde se guardarán los videos, playlists y canales.", dir_card)
+        dc_desc.setStyleSheet("color: #888888;")
+        dc_layout.addWidget(self.dir_title_label)
+        dc_layout.addWidget(dc_desc)
+
+        path_box = QHBoxLayout()
+        self.dir_input = LineEdit(dir_card)
+        self.dir_input.setText(config_manager.get("download_dir", str(Path.home() / "Downloads" / "Downfry")))
+        self.dir_input.setReadOnly(True)
+
+        self.browse_btn = PushButton(FIF.FOLDER, "Examinar...", dir_card)
+        self.browse_btn.setMinimumWidth(130)
+        self.browse_btn.clicked.connect(self._on_browse_folder)
+
+        path_box.addWidget(self.dir_input, stretch=1)
+        path_box.addWidget(self.browse_btn)
+        dc_layout.addLayout(path_box)
+        layout.addWidget(dir_card)
+
+        # 2. Aviso de videos duplicados
+        dup_card = CardWidget(container)
+        du_layout = QHBoxLayout(dup_card)
+        du_layout.setContentsMargins(16, 14, 16, 14)
+
+        du_info = QVBoxLayout()
+        du_title = SubtitleLabel("Aviso de videos duplicados", dup_card)
+        du_desc = CaptionLabel(
+            "Preguntar antes de volver a descargar un video individual que ya existe en el disco o en el historial.",
+            dup_card,
+        )
+        du_desc.setStyleSheet("color: #888888;")
+        du_info.addWidget(du_title)
+        du_info.addWidget(du_desc)
+        du_layout.addLayout(du_info, stretch=1)
+
+        self.dup_switch = SwitchButton(dup_card)
+        self.dup_switch.setOnText("Activado")
+        self.dup_switch.setOffText("Desactivado")
+        self.dup_switch.setChecked(config_manager.get("check_duplicates", True))
+        self.dup_switch.checkedChanged.connect(self._on_check_duplicates_changed)
+        du_layout.addWidget(self.dup_switch)
+        layout.addWidget(dup_card)
+
+        # 3. Límite de velocidad de descarga
+        speed_card = CardWidget(container)
+        sc_layout = QHBoxLayout(speed_card)
+        sc_layout.setContentsMargins(16, 14, 16, 14)
+
+        sc_info = QVBoxLayout()
+        sc_title = SubtitleLabel("Límite de velocidad de descarga", speed_card)
+        sc_desc = CaptionLabel(
+            "Limita la tasa de transferencia por video para no saturar tu conexión. Deja en 0 para velocidad ilimitada.",
+            speed_card,
+        )
+        sc_desc.setStyleSheet("color: #888888;")
+        sc_info.addWidget(sc_title)
+        sc_info.addWidget(sc_desc)
+        sc_layout.addLayout(sc_info, stretch=1)
+
+        speed_box = QHBoxLayout()
+        self.speed_input = LineEdit(speed_card)
+        self.speed_input.setPlaceholderText("0")
+        self.speed_input.setFixedWidth(120)
+        curr_spd = config_manager.get("speed_limit_value", 0)
+        self.speed_input.setText(str(curr_spd) if curr_spd else "")
+        self.speed_input.editingFinished.connect(self._on_speed_limit_finished)
+
+        self.speed_unit_combo = ComboBox(speed_card)
+        self.speed_unit_combo.setFixedWidth(100)
+        for u in ["KB/s", "MB/s", "KiB/s", "MiB/s"]:
+            self.speed_unit_combo.addItem(u, userData=u)
+        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
+        idx_u = self.speed_unit_combo.findData(curr_unit)
+        if idx_u >= 0:
+            self.speed_unit_combo.setCurrentIndex(idx_u)
+        self.speed_unit_combo.currentIndexChanged.connect(self._on_speed_unit_changed)
+
+        speed_box.addWidget(self.speed_input)
+        speed_box.addWidget(self.speed_unit_combo)
+        sc_layout.addLayout(speed_box)
+        layout.addWidget(speed_card)
+
+        # 4. Descargas simultáneas máximas
+        conc_card = CardWidget(container)
+        cc_layout = QHBoxLayout(conc_card)
+        cc_layout.setContentsMargins(16, 14, 16, 14)
+
+        cc_info = QVBoxLayout()
+        cc_title = SubtitleLabel("Descargas simultáneas máximas", conc_card)
+        cc_desc = CaptionLabel(
+            "Controla cuántas descargas corren a la vez en la cola. 1 secuencial es recomendado para evitar bloqueos.",
+            conc_card,
+        )
+        cc_desc.setStyleSheet("color: #888888;")
+        cc_info.addWidget(cc_title)
+        cc_info.addWidget(cc_desc)
+        cc_layout.addLayout(cc_info, stretch=1)
+
+        self.concurrent_combo = ComboBox(conc_card)
+        self.concurrent_combo.setFixedWidth(100)
+        for n in range(1, 6):
+            self.concurrent_combo.addItem(str(n), userData=n)
+        curr_conc = int(config_manager.get("max_concurrent_downloads", 1) or 1)
+        idx_c = self.concurrent_combo.findData(max(1, min(5, curr_conc)))
+        if idx_c >= 0:
+            self.concurrent_combo.setCurrentIndex(idx_c)
+        self.concurrent_combo.currentIndexChanged.connect(self._on_concurrent_changed)
+        cc_layout.addWidget(self.concurrent_combo)
+        layout.addWidget(conc_card)
+
+        # 5. Fecha de Publicación en Sistema de Archivos (al final de Descargas)
+        pub_date_card = CardWidget(container)
+        pd_layout = QHBoxLayout(pub_date_card)
+        pd_layout.setContentsMargins(16, 14, 16, 14)
+
+        pd_info = QVBoxLayout()
+        pd_title = SubtitleLabel("Usar fecha de publicación como Fecha de Creación del archivo", pub_date_card)
+        pd_desc = CaptionLabel(
+            "Fija la fecha de creación y modificación del archivo en Windows y Linux con la fecha exacta de publicación del video.",
+            pub_date_card,
+        )
+        pd_desc.setStyleSheet("color: #888888;")
+        pd_info.addWidget(pd_title)
+        pd_info.addWidget(pd_desc)
+        pd_layout.addLayout(pd_info, stretch=1)
+
+        self.pub_date_switch = SwitchButton(pub_date_card)
+        self.pub_date_switch.setOnText("Activado")
+        self.pub_date_switch.setOffText("Desactivado")
+        self.pub_date_switch.setChecked(config_manager.get("preserve_publish_date", True))
+        self.pub_date_switch.checkedChanged.connect(self._on_preserve_publish_date_changed)
+        pd_layout.addWidget(self.pub_date_switch)
+        layout.addWidget(pub_date_card)
+
+        layout.addStretch()
+        self.pages_stack.addWidget(self.downloads_page)
+
+    def _init_naming_page(self):
+        self.naming_page, container, layout = self._wrap_in_scroll(self.pages_stack)
+
+        self.template_editor = FilenameTemplateEditor(container, show_header=False)
+        self.template_editor.template_changed.connect(self._on_filename_template_changed)
+        layout.addWidget(self.template_editor)
+        layout.addStretch()
+
+        self.pages_stack.addWidget(self.naming_page)
+
+    def navigate_to(self, route_key: str):
+        if route_key == "root":
+            self.breadcrumb.setCurrentItem("root")
+            self.pages_stack.setCurrentWidget(self.root_page)
+            return
+
+        if self.breadcrumb.currentItem() and self.breadcrumb.currentItem().routeKey != "root":
+            self.breadcrumb.setCurrentItem("root")
+
+        labels = {
+            "downloads": "Descargas",
+            "naming": "Formato de nombres",
+        }
+        if route_key in labels:
+            self.breadcrumb.addItem(route_key, labels[route_key])
+            target = self.downloads_page if route_key == "downloads" else self.naming_page
+            self.pages_stack.setCurrentWidget(target)
+
+    def _on_breadcrumb_changed(self, route_key: str):
+        if route_key == "root":
+            self.pages_stack.setCurrentWidget(self.root_page)
+        elif route_key == "downloads":
+            self.pages_stack.setCurrentWidget(self.downloads_page)
+        elif route_key == "naming":
+            self.pages_stack.setCurrentWidget(self.naming_page)
 
     def _on_filename_template_changed(self, template: str):
         config_manager.set("filename_template", template)
-        InfoBar.success(
-            title="Formato guardado",
-            content="Plantilla de nombres de archivo actualizada.",
-            position=InfoBarPosition.TOP,
-            duration=2500,
-            parent=self.window(),
-        )
+        self.naming_nav_card.set_description(f"Editar formato de nombres de archivo  •  Actual: {template}")
 
     def _on_speed_limit_finished(self):
         self._on_speed_limit_changed(self.speed_input.text())
@@ -428,7 +516,7 @@ class SettingsView(QWidget):
         config_manager.set("speed_limit_unit", val)
 
     def _on_browse_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta por defecto", self.dir_input.text())
+        folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta de descargas", self.dir_input.text())
         if folder:
             self.dir_input.setText(folder)
             config_manager.set("download_dir", folder)
@@ -449,18 +537,6 @@ class SettingsView(QWidget):
             setTheme(Theme.LIGHT)
         else:
             setTheme(Theme.AUTO)
-
-    def _on_embed_metadata_changed(self, checked: bool):
-        config_manager.set("embed_metadata", checked)
-        config_manager.set("embed_chapters", checked)
-        st = "activada" if checked else "desactivada"
-        InfoBar.success(
-            title="Ajuste guardado",
-            content=f"Incrustación de metadatos y capítulos {st}.",
-            position=InfoBarPosition.TOP,
-            duration=2500,
-            parent=self.window(),
-        )
 
     def _on_preserve_publish_date_changed(self, checked: bool):
         config_manager.set("preserve_publish_date", checked)
@@ -516,7 +592,7 @@ class SettingsView(QWidget):
         w.yesButton.setText("Sí, vaciar ahora")
         w.cancelButton.setText("Cancelar")
         if w.exec():
-            c, total_bytes = RecycleBinManager.empty_trash()
+            c, _total_bytes = RecycleBinManager.empty_trash()
             self.refresh_trash_stats()
             self.trash_emptied.emit()
             InfoBar.success(
@@ -527,10 +603,25 @@ class SettingsView(QWidget):
                 parent=self.window(),
             )
 
+    def refresh_speed_limit(self):
+        """Sincroniza el límite de velocidad en Configuración desde config_manager sin disparar alertas."""
+        curr_spd = config_manager.get("speed_limit_value", 0)
+        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
+
+        self.speed_input.blockSignals(True)
+        self.speed_input.setText(str(curr_spd) if curr_spd else "")
+        self.speed_input.blockSignals(False)
+
+        self.speed_unit_combo.blockSignals(True)
+        idx_u = self.speed_unit_combo.findData(curr_unit)
+        if idx_u >= 0:
+            self.speed_unit_combo.setCurrentIndex(idx_u)
+        self.speed_unit_combo.blockSignals(False)
+
     def refresh_trash_stats(self):
         from downfry.core.recycle_bin import RecycleBinManager
         new_count, new_size = RecycleBinManager.get_trash_stats()
-        self.trash_stats_label.setText(f"Estado actual: {new_count} archivos ({new_size}) en la papelera.")
+        self.trash_stats_label.setText(f"Estado actual: {new_count} archivos  •  {new_size} en la papelera.")
 
     def _on_update_ytdlp(self):
         self.update_btn.setEnabled(False)

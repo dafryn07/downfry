@@ -66,8 +66,8 @@ class DownloadOptionsDialog(MessageBoxBase):
 
         # Selector Video vs Audio
         self.mode_segmented = SegmentedWidget(self)
-        self.mode_segmented.addItem("video", "🎬 Video (MP4)")
-        self.mode_segmented.addItem("audio", "🎵 Solo Audio")
+        self.mode_segmented.addItem("video", "Video")
+        self.mode_segmented.addItem("audio", "Audio")
         self.mode_segmented.setCurrentItem("video")
         self.mode_segmented.currentItemChanged.connect(self._on_mode_changed)
         self.viewLayout.addWidget(self.mode_segmented)
@@ -86,9 +86,9 @@ class DownloadOptionsDialog(MessageBoxBase):
 
         max_res_hint = self.data.get("max_resolution", "")
         best_label = (
-            f"Mejor calidad disponible (Auto {max_res_hint})"
+            f"Mejor calidad disponible · {max_res_hint}"
             if max_res_hint
-            else "Mejor calidad disponible (Automática 4K/1080p/720p)"
+            else "Mejor calidad disponible"
         )
         self.res_combo.addItem(best_label, userData="best")
 
@@ -98,8 +98,8 @@ class DownloadOptionsDialog(MessageBoxBase):
             res_to_show = standard_res
 
         for r in res_to_show:
-            suffix = "(4K)" if r == 2160 else "(2K QHD)" if r == 1440 else "(Full HD)" if r == 1080 else "(HD)" if r == 720 else ""
-            self.res_combo.addItem(f"Hasta {r}p {suffix}".strip(), userData=f"{r}p")
+            suffix = "4K" if r == 2160 else "2K QHD" if r == 1440 else "Full HD" if r == 1080 else "HD" if r == 720 else ""
+            self.res_combo.addItem(f"{r}p · {suffix}" if suffix else f"{r}p", userData=f"{r}p")
 
         default_q = config_manager.get("default_video_quality", "best")
         idx = self.res_combo.findData(default_q)
@@ -109,10 +109,6 @@ class DownloadOptionsDialog(MessageBoxBase):
         res_box.addWidget(res_label)
         res_box.addWidget(self.res_combo, stretch=1)
         v_layout.addLayout(res_box)
-
-        self.subtitles_check = CheckBox("Incrustar subtítulos disponibles (Español / Inglés)", video_page)
-        self.subtitles_check.setChecked(config_manager.get("embed_subtitles", True))
-        v_layout.addWidget(self.subtitles_check)
 
         self.stack.addWidget(video_page)
 
@@ -136,12 +132,12 @@ class DownloadOptionsDialog(MessageBoxBase):
         a_layout.addLayout(format_box)
 
         bitrate_box = QHBoxLayout()
-        bit_label = BodyLabel("Tasa de bits (Calidad):", audio_page)
+        bit_label = BodyLabel("Calidad de audio:", audio_page)
         self.audio_bitrate_combo = ComboBox(audio_page)
-        self.audio_bitrate_combo.addItem("320 kbps (Máxima calidad)", userData="320")
-        self.audio_bitrate_combo.addItem("256 kbps (Muy alta)", userData="256")
-        self.audio_bitrate_combo.addItem("192 kbps (Estándar recomendada)", userData="192")
-        self.audio_bitrate_combo.addItem("128 kbps (Ligero)", userData="128")
+        self.audio_bitrate_combo.addItem("320 kbps", userData="320")
+        self.audio_bitrate_combo.addItem("256 kbps", userData="256")
+        self.audio_bitrate_combo.addItem("192 kbps", userData="192")
+        self.audio_bitrate_combo.addItem("128 kbps", userData="128")
         def_bit = config_manager.get("default_audio_bitrate", "320")
         idx_bit = self.audio_bitrate_combo.findData(def_bit)
         if idx_bit >= 0:
@@ -153,20 +149,10 @@ class DownloadOptionsDialog(MessageBoxBase):
         self.stack.addWidget(audio_page)
         self.viewLayout.addWidget(self.stack)
 
-        self.thumb_check = CheckBox("Incrustar miniatura / carátula oficial", self)
-        self.thumb_check.setChecked(config_manager.get("embed_thumbnail", True))
-        self.viewLayout.addWidget(self.thumb_check)
-
-        ch_count = self.data.get("chapters_count", 0)
-        ch_label = f"Incrustar {ch_count} capítulos y metadatos (VLC / Reproductor)" if ch_count > 0 else "Incrustar capítulos y metadatos (Creador, fecha, VLC)"
-        self.chk_chapters = CheckBox(ch_label, self)
-        self.chk_chapters.setChecked(config_manager.get("embed_chapters", True) and config_manager.get("embed_metadata", True))
-        self.viewLayout.addWidget(self.chk_chapters)
-
         speed_box = QHBoxLayout()
         speed_lbl = BodyLabel("Límite de velocidad:", self)
         self.speed_val_input = LineEdit(self)
-        self.speed_val_input.setPlaceholderText("0 (Sin límite)")
+        self.speed_val_input.setPlaceholderText("0")
         self.speed_val_input.setFixedWidth(120)
         curr_spd = config_manager.get("speed_limit_value", 0)
         self.speed_val_input.setText(str(curr_spd) if curr_spd else "")
@@ -382,7 +368,6 @@ class DownloadOptionsDialog(MessageBoxBase):
         folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta de descarga", self.dir_input.text())
         if folder:
             self.dir_input.setText(folder)
-            config_manager.set("download_dir", folder)
             self._update_estimated_size()
 
     def get_options(self) -> Dict[str, Any]:
@@ -391,9 +376,9 @@ class DownloadOptionsDialog(MessageBoxBase):
         options: Dict[str, Any] = {
             "mode": mode,
             "target_dir": self.dir_input.text(),
-            "embed_thumbnail": self.thumb_check.isChecked(),
-            "embed_chapters": self.chk_chapters.isChecked(),
-            "embed_metadata": self.chk_chapters.isChecked(),
+            "embed_thumbnail": True,
+            "embed_chapters": True,
+            "embed_metadata": True,
             "preserve_publish_date": config_manager.get("preserve_publish_date", True),
             "download_playlist_scope": (
                 self.playlist_scope_combo.currentData() if self.playlist_scope_combo else "single"
@@ -412,7 +397,7 @@ class DownloadOptionsDialog(MessageBoxBase):
 
         if mode == "video":
             options["quality"] = self.res_combo.currentData() or "best"
-            options["embed_subtitles"] = self.subtitles_check.isChecked()
+            options["embed_subtitles"] = True
         else:
             options["audio_format"] = self.audio_format_combo.currentData() or "mp3"
             options["audio_bitrate"] = self.audio_bitrate_combo.currentData() or "320"
@@ -430,9 +415,11 @@ class DownloadOptionsDialog(MessageBoxBase):
         return options
 
     def save_preferences(self, options: Dict[str, Any]):
-        """Persiste en config_manager las preferencias del diálogo aceptado."""
-        config_manager.set("embed_chapters", options.get("embed_chapters", True))
-        config_manager.set("embed_metadata", options.get("embed_metadata", True))
+        """Persiste en config_manager las preferencias del diálogo aceptado sin sobrescribir download_dir."""
+        config_manager.set("embed_thumbnail", True)
+        config_manager.set("embed_subtitles", True)
+        config_manager.set("embed_chapters", True)
+        config_manager.set("embed_metadata", True)
         config_manager.set("speed_limit_value", options.get("speed_limit_value", 0))
         config_manager.set("speed_limit_unit", options.get("speed_limit_unit", "MB/s"))
 

@@ -108,7 +108,8 @@ class MainWindow(FluentWindow):
         )
 
     def _on_start_download(self, url: str, info: dict, options: dict):
-        """Pasa la descarga a la cola y cambia a la vista de descargas."""
+        """Pasa la descarga a la cola, sincroniza el límite de velocidad y cambia a descargas."""
+        self.settings_view.refresh_speed_limit()
         self.queue_view.add_download(url, info, options)
         # Cambiar automáticamente a la vista de descargas para ver el progreso
         self.switchTo(self.queue_view)

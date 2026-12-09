@@ -1,4 +1,4 @@
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from pathlib import Path
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -55,6 +55,7 @@ class HomeView(QWidget):
         super().__init__(parent)
         self.setObjectName("HomeView")
         self.analyze_thread: Optional[AnalyzeThread] = None
+        self._retired_analyze_threads: List[AnalyzeThread] = []
         self.current_info: Optional[Dict[str, Any]] = None
         self._init_ui()
 
@@ -143,19 +144,36 @@ class HomeView(QWidget):
         self.video_card.setVisible(False)
 
         if self.analyze_thread is not None:
-            try:
-                if self.analyze_thread.isRunning():
-                    self.analyze_thread.cancel()
-                self.analyze_thread.info_extracted.disconnect()
-                self.analyze_thread.error_occurred.disconnect()
-            except (RuntimeError, TypeError, Exception):
-                pass
+            prev = self.analyze_thread
             self.analyze_thread = None
+            try:
+                if prev.isRunning():
+                    prev.cancel()
+                    self._retired_analyze_threads.append(prev)
+                try:
+                    prev.info_extracted.disconnect()
+                    prev.error_occurred.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            except RuntimeError:
+                pass
 
-        self.analyze_thread = AnalyzeThread(url, self)
-        self.analyze_thread.info_extracted.connect(self._on_info_extracted)
-        self.analyze_thread.error_occurred.connect(self._on_analyze_error)
-        self.analyze_thread.start()
+        thread = AnalyzeThread(url, self)
+        thread.finished.connect(lambda t=thread: self._on_analyze_thread_finished(t))
+        thread.info_extracted.connect(self._on_info_extracted)
+        thread.error_occurred.connect(self._on_analyze_error)
+        self.analyze_thread = thread
+        thread.start()
+
+    def _on_analyze_thread_finished(self, thread: AnalyzeThread):
+        if self.analyze_thread is thread:
+            self.analyze_thread = None
+        if thread in self._retired_analyze_threads:
+            self._retired_analyze_threads.remove(thread)
+        try:
+            thread.deleteLater()
+        except RuntimeError:
+            pass
 
     def _on_info_extracted(self, info: Dict[str, Any]):
         self.progress_bar.setVisible(False)

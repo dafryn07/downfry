@@ -9,12 +9,12 @@ def clean_ansi(text: Any) -> str:
     return ANSI_RE.sub("", str(text)).strip()
 
 
-# Clientes optimizados inmunes al bloqueo anti-bot sin cookies y con soporte completo DASH (1080p, 4K, etc.)
+# Clientes optimizados: default entrega catálogo completo (4K/1080p DASH) y los demás actúan como respaldo anti-bot
 CLIENT_FALLBACK_CHAIN: List[List[str]] = [
+    ["default"],
     ["android_vr", "web_embedded"],
     ["ios", "web_embedded"],
     ["tv", "web_embedded"],
-    ["default"],
 ]
 
 
@@ -57,6 +57,26 @@ def _clone_extract_opts(base_opts: Dict[str, Any], clients: List[str]) -> Dict[s
     return opts
 
 
+def _has_hd_or_dash_formats(info: Dict[str, Any]) -> bool:
+    """Verifica si los formatos incluyen resolución HD (>=720p) o streams DASH de video separados."""
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        width = fmt.get("width") or 0
+        height = fmt.get("height") or 0
+        try:
+            eff_res = min(int(width), int(height)) if (width and height) else int(height or width or 0)
+        except (ValueError, TypeError):
+            eff_res = 0
+        if eff_res >= 720:
+            return True
+        if vcodec and vcodec != "none" and (not acodec or acodec == "none"):
+            return True
+    return False
+
+
 def extract_with_fallback(
     url: str,
     base_opts: Dict[str, Any],
@@ -70,6 +90,7 @@ def extract_with_fallback(
         chain.insert(0, preferred_client)
 
     last_err: Optional[Exception] = None
+    fallback_cand: Optional[Dict[str, Any]] = None
     for clients in chain:
         try_opts = _clone_extract_opts(base_opts, clients)
         try:
@@ -77,9 +98,15 @@ def extract_with_fallback(
                 cand = ydl.extract_info(url, download=False)
             if cand and (not require_formats or cand.get("formats") or cand.get("url")):
                 cand["_working_client"] = clients
-                return cand, None
+                if not require_formats or _has_hd_or_dash_formats(cand):
+                    return cand, None
+                if fallback_cand is None:
+                    fallback_cand = cand
         except Exception as exc:
             last_err = exc
             continue
+
+    if fallback_cand is not None:
+        return fallback_cand, None
 
     return None, last_err

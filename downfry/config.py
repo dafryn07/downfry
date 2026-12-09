@@ -68,6 +68,8 @@ class ConfigManager:
                     if isinstance(data, dict):
                         data.pop("browser_cookies", None)
                         cfg.update(data)
+                        cfg["embed_metadata"] = True
+                        cfg["embed_chapters"] = True
                         return cfg
             except Exception as e:
                 logger.warning("[ConfigManager] Error leyendo %s: %s", target.name, e)
@@ -76,10 +78,15 @@ class ConfigManager:
                         with open(CONFIG_FILE_BAK, "r", encoding="utf-8") as f:
                             data = json.load(f)
                             if isinstance(data, dict):
+                                data.pop("browser_cookies", None)
                                 cfg.update(data)
+                                cfg["embed_metadata"] = True
+                                cfg["embed_chapters"] = True
                                 return cfg
                     except Exception:
                         pass
+        cfg["embed_metadata"] = True
+        cfg["embed_chapters"] = True
         return cfg
 
     def save(self):

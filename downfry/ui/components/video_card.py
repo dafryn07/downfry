@@ -1,4 +1,4 @@
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QPixmap, QImage
 from PyQt6.QtWidgets import (
@@ -57,6 +57,7 @@ class VideoCard(CardWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.loader_thread: Optional[ImageLoaderThread] = None
+        self._retired_loaders: List[ImageLoaderThread] = []
         self._current_thumb_url: str = ""
         self._init_ui()
 
@@ -150,6 +151,21 @@ class VideoCard(CardWidget):
             date_info = f"  •  📅 {iso_date}" if upload_date_raw else ""
             self.info_label.setText(f"⏱️ {format_seconds(duration)}{date_info}{chapters_badge}")
 
+        # Cancelar cargador anterior de forma segura aunque ya se haya eliminado en Qt
+        if self.loader_thread is not None:
+            prev = self.loader_thread
+            self.loader_thread = None
+            try:
+                if prev.isRunning():
+                    prev.cancel()
+                    try:
+                        prev.image_loaded.disconnect()
+                    except (TypeError, RuntimeError):
+                        pass
+                    self._retired_loaders.append(prev)
+            except RuntimeError:
+                pass
+
         # Cargar miniatura (caché de QPixmap siempre en hilo GUI)
         self._current_thumb_url = thumbnail_url
         self.thumb_label.clear()
@@ -160,16 +176,21 @@ class VideoCard(CardWidget):
             self._apply_pixmap(_PIXMAP_CACHE[thumbnail_url])
             return
 
-        if self.loader_thread and self.loader_thread.isRunning():
-            self.loader_thread.cancel()
-            try:
-                self.loader_thread.image_loaded.disconnect()
-            except Exception:
-                pass
-        self.loader_thread = ImageLoaderThread(thumbnail_url, self)
-        self.loader_thread.finished.connect(self.loader_thread.deleteLater)
-        self.loader_thread.image_loaded.connect(self._on_image_loaded)
-        self.loader_thread.start()
+        thread = ImageLoaderThread(thumbnail_url, self)
+        thread.finished.connect(lambda t=thread: self._on_loader_finished(t))
+        thread.image_loaded.connect(self._on_image_loaded)
+        self.loader_thread = thread
+        thread.start()
+
+    def _on_loader_finished(self, thread: ImageLoaderThread):
+        if self.loader_thread is thread:
+            self.loader_thread = None
+        if thread in self._retired_loaders:
+            self._retired_loaders.remove(thread)
+        try:
+            thread.deleteLater()
+        except RuntimeError:
+            pass
 
     def _apply_pixmap(self, pixmap: QPixmap):
         scaled = pixmap.scaled(

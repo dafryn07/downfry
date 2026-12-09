@@ -19,4 +19,5 @@
 - Tras cualquier cambio de código, ejecutar:
   - `ruff check downfry tests`
   - `python -m unittest discover -s tests -p "test_*.py" -v`
-- Mantener `README.md` y la documentación sincronizados con cualquier cambio de funcionalidad o estructura.
+- Mantener `README.md` sincronizado con cualquier cambio de funcionalidad o estructura.
+- **Flujo de Releases**: Nunca hacer `git commit`, crear tags, hacer `git push` ni publicar un Release público en GitHub hasta que el usuario pruebe los cambios en local y dé luz verde explícita.

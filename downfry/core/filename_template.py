@@ -28,12 +28,11 @@ VALID_TOKEN_KEYS = {t["key"] for t in AVAILABLE_TOKENS}
 TOKEN_LABELS: Dict[str, str] = {t["key"]: t["label"] for t in AVAILABLE_TOKENS}
 
 FILENAME_PRESETS: List[Tuple[str, str, str]] = [
-    ("default", "Estándar Downfry (Por defecto)", "{title} [{quality}] - {channel}"),
-    ("chronological", "Cronológico (Fecha al inicio)", "{date} - {title} [{quality}] - {channel}"),
+    ("default", "Estándar Downfry", "{title} [{quality}] - {channel}"),
+    ("chronological", "Cronológico", "{date} - {title} [{quality}] - {channel}"),
     ("compact_id", "Compacto con ID", "{title} [{id}] [{quality}]"),
-    ("detailed", "Detallado (Duración, Calidad e ID)", "[{duration}] {title} [{quality}] [{id}] - {channel}"),
+    ("detailed", "Detallado", "[{duration}] {title} [{quality}] [{id}] - {channel}"),
     ("playlist_numbered", "Playlist numerada", "{index} - {title} [{quality}] - {channel}"),
-    ("technical", "Técnico (Resolución, FPS y Códec)", "{title} [{resolution} {fps} {vcodec}] [{id}]"),
 ]
 
 _TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")

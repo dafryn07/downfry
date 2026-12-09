@@ -98,6 +98,19 @@ jobs:
         run: |
           python build_exe.py --zip --tag "${{ github.ref_name }}"
 
+      - name: Cleanup obsolete beta releases
+        if: steps.release_meta.outputs.is_prerelease == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $releases = gh release list --json tagName,isPrerelease | ConvertFrom-Json
+          foreach ($rel in $releases) {
+            if ($rel.isPrerelease -and ($rel.tagName -match "-beta")) {
+              gh release delete $rel.tagName --yes --cleanup-tag
+            }
+          }
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

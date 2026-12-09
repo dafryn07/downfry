@@ -82,9 +82,33 @@ class TestDownloader(IsolatedConfigTestCase):
 
     def test_client_fallback_chain_optimization(self):
         self.assertGreater(len(CLIENT_FALLBACK_CHAIN), 1)
-        self.assertNotEqual(CLIENT_FALLBACK_CHAIN[0], ["default"])
-        self.assertEqual(CLIENT_FALLBACK_CHAIN[0], ["android_vr", "web_embedded"])
-        self.assertEqual(CLIENT_FALLBACK_CHAIN[-1], ["default"])
+        self.assertEqual(CLIENT_FALLBACK_CHAIN[0], ["default"])
+        self.assertIn(["android_vr", "web_embedded"], CLIENT_FALLBACK_CHAIN)
+
+    def test_extract_with_fallback_skips_360p_only_when_hd_available(self):
+        from unittest.mock import MagicMock
+        from downfry.core.ytdlp_client import extract_with_fallback
+
+        ydl_360 = MagicMock()
+        ydl_360.__enter__.return_value.extract_info.return_value = {
+            "formats": [{"height": 360, "width": 640, "vcodec": "avc1", "acodec": "mp4a"}]
+        }
+        ydl_1080 = MagicMock()
+        ydl_1080.__enter__.return_value.extract_info.return_value = {
+            "formats": [{"height": 1080, "width": 1920, "vcodec": "avc1", "acodec": "none"}]
+        }
+
+        with patch("downfry.core.ytdlp_client.yt_dlp.YoutubeDL", side_effect=[ydl_360, ydl_1080]):
+            info, err = extract_with_fallback(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                {},
+                require_formats=True,
+                preferred_client=["android_vr", "web_embedded"],
+            )
+        self.assertIsNone(err)
+        self.assertIsNotNone(info)
+        self.assertEqual(info["_working_client"], ["default"])
+        self.assertEqual(info["formats"][0]["height"], 1080)
 
     def test_subtitle_429_fallback_downloads_video(self):
         worker = DownloadWorker(
