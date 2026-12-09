@@ -25,7 +25,7 @@ from downfry.config import config_manager
 
 
 class DownloadOptionsDialog(MessageBoxBase):
-    """Diálogo estilo Seal con cálculo exacto por pestaña y selector Video Único vs Playlist."""
+    """Diálogo de configuración por descarga con cálculo por pestaña y selector Video vs Playlist."""
 
     def __init__(self, data: Dict[str, Any], parent=None):
         super().__init__(parent=parent)
@@ -50,7 +50,7 @@ class DownloadOptionsDialog(MessageBoxBase):
         title_label = SubtitleLabel("Opciones de Descarga", self)
         self.viewLayout.addWidget(title_label)
 
-        # Opción estilo Seal cuando el enlace es un video dentro de una Playlist
+        # Selector cuando el enlace es un video dentro de una Playlist
         self.playlist_scope_combo = None
         if self.has_playlist and not self.is_playlist and not self.is_channel:
             scope_card = CardWidget(self)
@@ -110,7 +110,7 @@ class DownloadOptionsDialog(MessageBoxBase):
         res_box.addWidget(self.res_combo, stretch=1)
         v_layout.addLayout(res_box)
 
-        self.subtitles_check = CheckBox("Incrustar subtítulos automáticos (Español / Inglés)", video_page)
+        self.subtitles_check = CheckBox("Incrustar subtítulos disponibles (Español / Inglés)", video_page)
         self.subtitles_check.setChecked(config_manager.get("embed_subtitles", True))
         v_layout.addWidget(self.subtitles_check)
 
@@ -386,6 +386,7 @@ class DownloadOptionsDialog(MessageBoxBase):
             self._update_estimated_size()
 
     def get_options(self) -> Dict[str, Any]:
+        """Retorna las opciones elegidas sin efectos secundarios en configuración."""
         mode = self.current_mode
         options: Dict[str, Any] = {
             "mode": mode,
@@ -409,35 +410,39 @@ class DownloadOptionsDialog(MessageBoxBase):
         options["speed_limit_value"] = sp_val
         options["speed_limit_unit"] = sp_unit
 
-        config_manager.set("embed_chapters", self.chk_chapters.isChecked())
-        config_manager.set("embed_metadata", self.chk_chapters.isChecked())
-        config_manager.set("speed_limit_value", sp_val)
-        config_manager.set("speed_limit_unit", sp_unit)
-
         if mode == "video":
             options["quality"] = self.res_combo.currentData() or "best"
             options["embed_subtitles"] = self.subtitles_check.isChecked()
-            config_manager.set("default_video_quality", options["quality"])
         else:
             options["audio_format"] = self.audio_format_combo.currentData() or "mp3"
             options["audio_bitrate"] = self.audio_bitrate_combo.currentData() or "320"
             options["embed_subtitles"] = False
-            config_manager.set("default_audio_format", options["audio_format"])
-            config_manager.set("default_audio_bitrate", options["audio_bitrate"])
 
         if self.is_channel:
-            inc_v = self.ch_videos_check.isChecked()
-            inc_s = self.ch_shorts_check.isChecked()
-            inc_l = self.ch_lives_check.isChecked()
-            options["include_videos"] = inc_v
-            options["include_shorts"] = inc_s
-            options["include_lives"] = inc_l
-            config_manager.set("channel_download_videos", inc_v)
-            config_manager.set("channel_download_shorts", inc_s)
-            config_manager.set("channel_download_lives", inc_l)
+            options["include_videos"] = self.ch_videos_check.isChecked()
+            options["include_shorts"] = self.ch_shorts_check.isChecked()
+            options["include_lives"] = self.ch_lives_check.isChecked()
         else:
             options["include_videos"] = True
             options["include_shorts"] = True
             options["include_lives"] = True
 
         return options
+
+    def save_preferences(self, options: Dict[str, Any]):
+        """Persiste en config_manager las preferencias del diálogo aceptado."""
+        config_manager.set("embed_chapters", options.get("embed_chapters", True))
+        config_manager.set("embed_metadata", options.get("embed_metadata", True))
+        config_manager.set("speed_limit_value", options.get("speed_limit_value", 0))
+        config_manager.set("speed_limit_unit", options.get("speed_limit_unit", "MB/s"))
+
+        if options.get("mode") == "video":
+            config_manager.set("default_video_quality", options.get("quality", "best"))
+        else:
+            config_manager.set("default_audio_format", options.get("audio_format", "mp3"))
+            config_manager.set("default_audio_bitrate", options.get("audio_bitrate", "320"))
+
+        if self.is_channel:
+            config_manager.set("channel_download_videos", options.get("include_videos", True))
+            config_manager.set("channel_download_shorts", options.get("include_shorts", True))
+            config_manager.set("channel_download_lives", options.get("include_lives", True))

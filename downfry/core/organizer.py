@@ -1,15 +1,89 @@
 import os
+import re
 from pathlib import Path
-from typing import Optional, Dict, Any, Tuple, List
+from typing import Optional, Dict, Any, Tuple
 from downfry.utils.formatting import sanitize_filename, parse_iso_date
 from downfry.config import config_manager, history_manager
+from downfry.core.filename_template import (
+    DEFAULT_FILENAME_TEMPLATE,
+    build_token_context,
+    render_filename_stem,
+)
+
+
+def titles_match_filename(
+    entry_title: str,
+    filename_stem: str,
+    expected_stem: Optional[str] = None,
+) -> bool:
+    """Comprueba con precisión si un título coincide con el nombre base de un archivo en disco.
+
+    Soporta coincidencia directa contra el nombre esperado por la plantilla activa,
+    el formato estándar ("Título [Calidad] - Canal", "Título - Canal", "Título"),
+    plantillas con prefijos estructurados ([duración], índice, fecha, ID) y el formato
+    histórico ("YYYY-MM-DD - Título [Calidad] - Canal"), evitando falsos positivos episódicos.
+    """
+    if not filename_stem:
+        return False
+
+    f_stem = filename_stem.lower().replace("_", " ").strip()
+    if expected_stem and f_stem == expected_stem.lower().replace("_", " ").strip():
+        return True
+
+    clean_title = sanitize_filename(entry_title).lower().strip()
+    if not clean_title:
+        return False
+
+    norm_title = (
+        clean_title.replace("“", "")
+        .replace("”", "")
+        .replace('"', "")
+        .replace("'", "")
+        .replace("_", " ")
+        .strip()
+    )
+    if not norm_title:
+        return False
+
+    def _matches_core(candidate: str) -> bool:
+        return (
+            candidate.startswith(f"{norm_title} [")
+            or candidate.startswith(f"{norm_title} - ")
+            or norm_title == candidate
+        )
+
+    if _matches_core(f_stem):
+        return True
+
+    if f" - {norm_title} [" in f_stem or f" - {norm_title} - " in f_stem:
+        return True
+
+    match = re.search(r"^\d{4}-\d{2}-\d{2}\s*-\s*(.+?)\s*\[", f_stem)
+    if match and match.group(1).strip() == norm_title:
+        return True
+
+    match_plain = re.search(r"^\d{4}-\d{2}-\d{2}\s*-\s*(.+)$", f_stem)
+    if match_plain and match_plain.group(1).strip() == norm_title:
+        return True
+
+    # Prefijos estructurados comunes de plantillas custom: [12m34s], 01 -, 2025-05-18 -
+    stripped_prefixes = re.sub(
+        r"^(?:\[[^\]]+\]\s*|\(\s*[^)]+\s*\)\s*|\d{4}-\d{2}-\d{2}\s*-\s*|\d{1,4}\s*-\s*)+",
+        "",
+        f_stem,
+    ).strip()
+    if stripped_prefixes and stripped_prefixes != f_stem and _matches_core(stripped_prefixes):
+        return True
+
+    return False
 
 
 class PathOrganizer:
     """Gestiona la jerarquía de directorios y nombres de archivos para Downfry.
-    
-    Regla estricta: Todos los nombres de archivo inician con YYYY-MM-DD para
-    garantizar ordenamiento cronológico en cualquier sistema operativo.
+
+    Formato de nombre limpio: Título [Calidad] - Canal.
+    La fecha de publicación se conserva en los timestamps NTFS/metadatos y en la
+    jerarquía Canal / Año / Mes / [Videos | Shorts | Directos] para canales.
     """
 
     @staticmethod
@@ -47,15 +121,17 @@ class PathOrganizer:
         separate_channel_categories: bool = True,
         quality_tag: Optional[str] = None,
         forced_category: Optional[str] = None,
+        filename_template: Optional[str] = None,
+        mode: str = "video",
+        playlist_index: Optional[int] = None,
+        audio_format: Optional[str] = None,
     ) -> tuple[Path, str, Path]:
-        """Calcula la carpeta de destino y el nombre de archivo final.
-        
+        """Calcula la carpeta de destino y el nombre de archivo final según la plantilla activa.
+
         Retorna: (target_directory, filename_without_ext, full_archive_path_or_none)
         """
         base_path = Path(base_dir)
 
-        # 1. Obtener y parsear metadatos básicos
-        raw_title = info.get("title") or "Video_Sin_Titulo"
         uploader = (
             info.get("uploader")
             or info.get("channel")
@@ -74,17 +150,7 @@ class PathOrganizer:
                 dt_utc = datetime.fromtimestamp(pub_ts, timezone.utc)
                 upload_date_raw = dt_utc.strftime("%Y%m%d")
 
-        iso_date, year, month_folder = parse_iso_date(upload_date_raw)
-
-        clean_title = sanitize_filename(raw_title)
-        clean_uploader = sanitize_filename(uploader)
-
-        # Evitar duplicar el canal si el título ya termina con el nombre del canal
-        for sep in [" - ", " | ", " -- ", " : "]:
-            suffix = f"{sep}{clean_uploader}".lower()
-            if clean_title.lower().endswith(suffix):
-                clean_title = clean_title[:-len(suffix)].strip()
-                break
+        _iso_date, year, month_folder = parse_iso_date(upload_date_raw)
 
         # 2. Organización según tipo de descarga
         archive_path = None
@@ -117,24 +183,23 @@ class PathOrganizer:
             target_dir = base_path
             archive_path = base_path / "download_archive.txt"
 
-        # 3. Nombre de archivo estricto: YYYY-MM-DD - Título [Calidad] - Canal
-        q_suffix = f" [{sanitize_filename(str(quality_tag))}]" if quality_tag else ""
-        file_stem = f"{iso_date} - {clean_title}{q_suffix} - {clean_uploader}"
-
-        # 4. Truncado inteligente para garantizar que la ruta completa nunca exceda 240 caracteres (Windows MAX_PATH)
-        candidate_full_path = str(target_dir / f"{file_stem}.mp4.part")
-        if len(candidate_full_path) > 240:
-            excess = len(candidate_full_path) - 240
-            if len(clean_title) > excess + 15:
-                clean_title = clean_title[:len(clean_title) - excess].rstrip(". ")
-            else:
-                clean_title = clean_title[:15].rstrip(". ")
-                cand_len = len(str(target_dir / f"{iso_date} - {clean_title}{q_suffix} - {clean_uploader}.mp4.part"))
-                if cand_len > 240:
-                    excess_up = cand_len - 240
-                    if len(clean_uploader) > excess_up + 10:
-                        clean_uploader = clean_uploader[:len(clean_uploader) - excess_up].rstrip(". ")
-            file_stem = f"{iso_date} - {clean_title}{q_suffix} - {clean_uploader}"
+        # 3. Renderizado de nombre de archivo con plantilla activa y truncado seguro MAX_PATH
+        template = (
+            filename_template
+            if filename_template is not None
+            else config_manager.get("filename_template", DEFAULT_FILENAME_TEMPLATE)
+        )
+        context = build_token_context(
+            info,
+            quality_tag=quality_tag,
+            mode=mode,
+            channel_name=channel_name,
+            playlist_title=playlist_title,
+            playlist_index=playlist_index,
+            audio_format=audio_format,
+            include_channel_in_template="{channel}" in str(template or DEFAULT_FILENAME_TEMPLATE),
+        )
+        file_stem = render_filename_stem(template, context, target_dir=target_dir, max_full_path=240)
 
         return target_dir, file_stem, archive_path
 
@@ -176,30 +241,25 @@ def find_existing_download(vid_id: str, title: str, download_dir: Optional[str] 
 
     # 3. Comprobar archivos físicos en el directorio de descargas y subcarpetas (excluyendo .temp y papelera)
     if target_path.exists():
-        clean_title = sanitize_filename(title).lower().strip() if title else ""
-        norm_title = clean_title.replace("“", "").replace("”", "").replace('"', "").replace("'", "").strip()
-        words = [w for w in norm_title.split() if len(w) > 3][:4] if len(norm_title) >= 10 else []
-
         scanned = 0
+        valid_exts = (".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".flac", ".wav")
         try:
             for f in target_path.rglob("*"):
                 scanned += 1
-                if scanned > 1200:
+                if scanned > 2000:
                     break
                 if any(part.startswith(".") or part.lower() in ("papelera", ".temp") for part in f.parts):
                     continue
                 if not f.is_file():
                     continue
-                if f.suffix.lower() not in (".mp4", ".mkv", ".webm", ".mp3", ".m4a"):
+                if f.suffix.lower() not in valid_exts:
                     continue
 
-                if vid_id and vid_id in f.name:
+                if vid_id and len(vid_id.strip()) >= 6 and vid_id.strip() in f.name:
                     return ("Archivo en Disco", str(f))
 
-                if words:
-                    f_clean = f.stem.lower()
-                    if all(w in f_clean for w in words):
-                        return ("Archivo en Disco", str(f))
+                if title and titles_match_filename(title, f.stem):
+                    return ("Archivo en Disco", str(f))
         except Exception:
             pass
 

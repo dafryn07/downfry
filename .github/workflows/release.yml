@@ -38,13 +38,18 @@ jobs:
       - name: Install system dependencies (Ubuntu)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg libgl1-mesa-glx libegl1-mesa libxkbcommon-x11-0 libpulse0 libasound2 libxcb-cursor0 xvfb
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg libgl1 libegl1 libxkbcommon-x11-0 libpulse0 libxcb-cursor0 xvfb
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install ruff
+
+      - name: Lint with Ruff
+        run: |
+          ruff check downfry tests
 
       - name: Run unit tests (Windows)
         if: runner.os == 'Windows'
@@ -78,19 +83,25 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build Executable
-        run: |
-          python build_exe.py
-
-      - name: Package Portable ZIP
+      - name: Detect Release Channel
+        id: release_meta
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/Downfry/* -DestinationPath Downfry-Windows-Portable.zip -CompressionLevel Optimal
+          $tag = "${{ github.ref_name }}"
+          $isPre = ($tag -match "-beta|-alpha|-rc")
+          "is_prerelease=$($isPre.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Executable and Portable ZIP
+        shell: pwsh
+        run: |
+          python build_exe.py --zip --tag "${{ github.ref_name }}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: Downfry-Windows-Portable.zip
+          files: |
+            dist/Downfry-*.zip
+            dist/SHA256SUMS.txt
           draft: false
-          prerelease: false
+          prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
           generate_release_notes: true

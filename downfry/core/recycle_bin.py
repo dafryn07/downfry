@@ -6,6 +6,9 @@ import threading
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional
 from downfry.config import config_manager, history_manager
+from downfry.utils.logging_setup import get_logger
+
+logger = get_logger("recycle_bin")
 
 RETENTION_SECONDS: Dict[str, Optional[int]] = {
     "24h": 24 * 3600,
@@ -112,7 +115,7 @@ class RecycleBinManager:
                 size_bytes = p.stat().st_size
                 shutil.move(str(p), str(trash_path))
             except Exception as e:
-                print(f"[RecycleBin] Error moviendo archivo a papelera: {e}")
+                logger.error("[RecycleBin] Error moviendo archivo a papelera: %s", e)
                 return False
 
             hist_meta = metadata or {}
@@ -175,7 +178,7 @@ class RecycleBinManager:
             cls._save_index(remaining)
 
         if purged_count > 0:
-            print(f"[RecycleBin] Se purgaron {purged_count} archivos caducados de la papelera.")
+            logger.info("[RecycleBin] Se purgaron %d archivos caducados de la papelera.", purged_count)
         return purged_count
 
     @classmethod
@@ -185,7 +188,7 @@ class RecycleBinManager:
             index_data = cls._load_index()
             count = 0
             total_bytes = 0
-            for trash_name, meta in index_data.items():
+            for _trash_name, meta in index_data.items():
                 t_path = Path(meta.get("trash_path", ""))
                 try:
                     if t_path.exists():
@@ -205,7 +208,7 @@ class RecycleBinManager:
             index_data = cls._load_index()
             valid_count = 0
             total_bytes = 0
-            for trash_name, meta in index_data.items():
+            for _trash_name, meta in index_data.items():
                 t_path = Path(meta.get("trash_path", ""))
                 if t_path.exists():
                     valid_count += 1
@@ -263,7 +266,7 @@ class RecycleBinManager:
             try:
                 shutil.move(str(trash_path), str(target_file))
             except Exception as e:
-                print(f"[RecycleBin] Error al restaurar archivo: {e}")
+                logger.error("[RecycleBin] Error al restaurar archivo: %s", e)
                 return False
 
             from downfry.utils.formatting import format_bytes

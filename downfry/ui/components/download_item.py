@@ -1,5 +1,3 @@
-import os
-import subprocess
 from typing import Optional
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout, QSizePolicy
@@ -15,15 +13,17 @@ from qfluentwidgets import (
 
 
 class DownloadItemCard(CardWidget):
-    """Tarjeta individual que representa una descarga activa en la cola con acceso rápido a la carpeta."""
+    """Tarjeta individual que representa una descarga activa, en cola o finalizada."""
 
     cancel_requested = pyqtSignal()
+    retry_requested = pyqtSignal()
 
     def __init__(self, title: str, target_dir: str = "", parent=None):
         super().__init__(parent)
         self.title = title
         self.target_dir = target_dir
         self.last_filepath: Optional[str] = None
+        self.state: str = "running"  # "queued" | "running" | "completed" | "error" | "cancelled"
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._init_ui()
 
@@ -49,6 +49,11 @@ class DownloadItemCard(CardWidget):
         self.open_folder_btn.setVisible(False)
         self.open_folder_btn.clicked.connect(self._on_open_folder)
         top_layout.addWidget(self.open_folder_btn)
+
+        self.retry_btn = PushButton(FIF.SYNC, "Reintentar", self)
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(self.retry_requested.emit)
+        top_layout.addWidget(self.retry_btn)
 
         self.cancel_btn = TransparentToolButton(FIF.CLOSE, self)
         self.cancel_btn.setToolTip("Cancelar descarga")
@@ -87,16 +92,39 @@ class DownloadItemCard(CardWidget):
         if target:
             open_in_explorer(target)
 
+    def set_queued(self):
+        self.state = "queued"
+        self.progress_bar.setValue(0)
+        self.status_label.setText("⏳ En cola...")
+        self.status_label.setStyleSheet("color: #888888;")
+        self.stats_label.setText("Esperando turno")
+        self.stats_label.setStyleSheet("color: #888888; font-weight: 500;")
+        self.cancel_btn.setVisible(True)
+        self.retry_btn.setVisible(False)
+        self.play_btn.setVisible(False)
+        self.open_folder_btn.setVisible(False)
+
+    def set_running(self):
+        self.state = "running"
+        self.status_label.setText("")
+        self.status_label.setStyleSheet("color: #888888;")
+        self.stats_label.setText("Iniciando descarga...")
+        self.stats_label.setStyleSheet("color: #0078D4; font-weight: 500;")
+        self.cancel_btn.setVisible(True)
+        self.retry_btn.setVisible(False)
+
     def update_progress(self, percent: float, speed_str: str, eta_str: str, size_str: str):
         self.progress_bar.setValue(int(percent))
         self.status_label.setText("")
         self.stats_label.setText(f"{percent:.1f}%  •  {speed_str}  •  ETA: {eta_str}  •  {size_str}")
+        self.stats_label.setStyleSheet("color: #0078D4; font-weight: 500;")
 
     def update_batch_progress(self, current: int, total: int, title: str):
         pct = int((current / total) * 100) if total > 0 else 0
         self.progress_bar.setValue(pct)
         self.status_label.setText(f"Descargando [{current}/{total}]: {title}")
         self.stats_label.setText(f"{current} / {total} ({pct}%)")
+        self.stats_label.setStyleSheet("color: #0078D4; font-weight: 500;")
 
     def update_status(self, status: str):
         if status.startswith("Descargando"):
@@ -109,6 +137,7 @@ class DownloadItemCard(CardWidget):
             self.stats_label.setText(status)
 
     def set_completed(self, filepath: str):
+        self.state = "completed"
         self.last_filepath = filepath
         self.progress_bar.setValue(100)
         self.status_label.setText("✅ Descarga completada")
@@ -118,9 +147,22 @@ class DownloadItemCard(CardWidget):
         self.play_btn.setVisible(True)
         self.open_folder_btn.setVisible(True)
         self.cancel_btn.setVisible(False)
+        self.retry_btn.setVisible(False)
 
     def set_error(self, err_msg: str):
+        self.state = "error"
         self.status_label.setText("❌ Error en la descarga")
         self.status_label.setStyleSheet("color: #D83B01; font-weight: bold;")
         self.stats_label.setText(err_msg)
+        self.stats_label.setStyleSheet("color: #D83B01; font-weight: 500;")
         self.cancel_btn.setVisible(False)
+        self.retry_btn.setVisible(True)
+
+    def set_cancelled(self):
+        self.state = "cancelled"
+        self.status_label.setText("⏹️ Cancelada")
+        self.status_label.setStyleSheet("color: #888888; font-weight: bold;")
+        self.stats_label.setText("Detenida por el usuario")
+        self.stats_label.setStyleSheet("color: #888888; font-weight: 500;")
+        self.cancel_btn.setVisible(False)
+        self.retry_btn.setVisible(True)

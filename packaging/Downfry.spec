@@ -53,6 +53,10 @@ excludes = [
     'sympy',
     'tkinter',
     'unittest',
+    'pydoc',
+    'doctest',
+    'lib2to3',
+    'test',
 ]
 
 a = Analysis(

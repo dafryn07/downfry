@@ -1,5 +1,4 @@
 import os
-import subprocess
 from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (
@@ -15,6 +14,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    ComboBox,
     PushButton,
     SegmentedWidget,
     LineEdit,
@@ -24,13 +24,13 @@ from qfluentwidgets import (
     InfoBarPosition,
 )
 from downfry.config import history_manager, config_manager
+from downfry.utils.formatting import open_file
 
 
 class HistoryItemCard(CardWidget):
     """Tarjeta individual que muestra un archivo completado en el historial."""
 
     file_deleted = pyqtSignal()
-    play_internal_requested = pyqtSignal(dict)
 
     def __init__(self, entry: dict, parent=None):
         super().__init__(parent)
@@ -63,20 +63,14 @@ class HistoryItemCard(CardWidget):
 
         layout.addLayout(info_layout, stretch=1)
 
-        # Botones de acción
+        # Botones de acción: Abrir archivo, En Explorador, Eliminar
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(8)
 
-        self.play_btn = PushButton(FIF.PLAY, "Reproducir", self)
-        self.play_btn.setMinimumWidth(100)
-        self.play_btn.clicked.connect(self._on_play_internal)
+        self.play_btn = PushButton(FIF.PLAY, "Abrir archivo", self)
+        self.play_btn.setMinimumWidth(120)
+        self.play_btn.clicked.connect(self._on_open_file)
         btn_layout.addWidget(self.play_btn)
-
-        self.vlc_btn = PushButton(FIF.APPLICATION, "Reproductor externo", self)
-        self.vlc_btn.setMinimumWidth(140)
-        self.vlc_btn.setToolTip("Abrir en el reproductor predeterminado del sistema")
-        self.vlc_btn.clicked.connect(self._on_open_file)
-        btn_layout.addWidget(self.vlc_btn)
 
         self.folder_btn = PushButton(FIF.FOLDER, "En Explorador", self)
         self.folder_btn.setMinimumWidth(125)
@@ -90,22 +84,13 @@ class HistoryItemCard(CardWidget):
 
         layout.addLayout(btn_layout)
 
-    def _on_play_internal(self):
-        filepath = self.entry.get("filepath", "")
-        if filepath and os.path.exists(filepath):
-            self.play_internal_requested.emit(self.entry)
-        else:
-            self._on_open_file()
-
     def _on_open_file(self):
         filepath = self.entry.get("filepath", "")
         if filepath and os.path.exists(filepath):
-            try:
-                os.startfile(filepath)
-            except Exception as e:
+            if not open_file(filepath):
                 InfoBar.error(
                     title="Error al abrir archivo",
-                    content=str(e),
+                    content="No se pudo abrir el archivo con la aplicación predeterminada.",
                     position=InfoBarPosition.TOP,
                     duration=3000,
                     parent=self.window(),
@@ -278,11 +263,11 @@ class ArchiveEntryCard(CardWidget):
         try:
             if self.archive_path.exists():
                 lines = self.archive_path.read_text(encoding="utf-8").splitlines()
-                lines = [l for l in lines if l.strip() != self.record_text.strip()]
+                lines = [line for line in lines if line.strip() != self.record_text.strip()]
                 self.archive_path.write_text("\n".join(lines), encoding="utf-8")
             InfoBar.success(
                 title="Registro liberado",
-                content=f"Ahora puedes volver a descargar este video.",
+                content="Ahora puedes volver a descargar este video.",
                 position=InfoBarPosition.TOP,
                 duration=3000,
                 parent=parent_for_infobar,
@@ -302,11 +287,20 @@ class HistoryView(QWidget):
     """Vista de historial con pestaña de Archivos Descargados y Registro Antiduplicados."""
 
     file_deleted = pyqtSignal()
-    play_internal_requested = pyqtSignal(dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("HistoryView")
+        self._archive_entries_cache: list = []
+        self._history_search_timer = QTimer(self)
+        self._history_search_timer.setSingleShot(True)
+        self._history_search_timer.setInterval(200)
+        self._history_search_timer.timeout.connect(self.reload_history)
+
+        self._archive_search_timer = QTimer(self)
+        self._archive_search_timer.setSingleShot(True)
+        self._archive_search_timer.setInterval(200)
+        self._archive_search_timer.timeout.connect(lambda: self.reload_archive(force_disk=False))
         self._init_ui()
 
     def _init_ui(self):
@@ -341,6 +335,23 @@ class HistoryView(QWidget):
         self.files_page = QWidget()
         fp_layout = QVBoxLayout(self.files_page)
         fp_layout.setContentsMargins(0, 0, 0, 0)
+        fp_layout.setSpacing(10)
+
+        files_filter_box = QHBoxLayout()
+        self.history_search = LineEdit(self.files_page)
+        self.history_search.setPlaceholderText("Buscar por título o canal en el historial...")
+        self.history_search.setClearButtonEnabled(True)
+        self.history_search.textChanged.connect(lambda _t: self._history_search_timer.start())
+        files_filter_box.addWidget(self.history_search, stretch=1)
+
+        self.mode_filter_combo = ComboBox(self.files_page)
+        self.mode_filter_combo.setFixedWidth(140)
+        self.mode_filter_combo.addItem("Todos", userData="all")
+        self.mode_filter_combo.addItem("🎬 Video", userData="video")
+        self.mode_filter_combo.addItem("🎵 Audio", userData="audio")
+        self.mode_filter_combo.currentIndexChanged.connect(lambda _i: self.reload_history())
+        files_filter_box.addWidget(self.mode_filter_combo)
+        fp_layout.addLayout(files_filter_box)
 
         self.files_scroll = QScrollArea(self.files_page)
         self.files_scroll.setWidgetResizable(True)
@@ -369,7 +380,7 @@ class HistoryView(QWidget):
         search_box.addWidget(self.archive_search, stretch=1)
 
         self.reload_archive_btn = PushButton(FIF.SYNC, "Actualizar", self.archive_page)
-        self.reload_archive_btn.clicked.connect(self.reload_archive)
+        self.reload_archive_btn.clicked.connect(lambda: self.reload_archive(force_disk=True))
         search_box.addWidget(self.reload_archive_btn)
         ap_layout.addLayout(search_box)
 
@@ -395,16 +406,29 @@ class HistoryView(QWidget):
             self.reload_history()
         else:
             self.stack.setCurrentIndex(1)
-            self.reload_archive()
+            self.reload_archive(force_disk=True)
 
     def reload_history(self):
-        """Recarga la lista de archivos descargados desde history_manager."""
+        """Recarga la lista de archivos descargados desde history_manager con filtro en memoria."""
         while self.files_items_layout.count() > 0:
             child = self.files_items_layout.takeAt(0)
             if child.widget():
                 child.widget().deleteLater()
 
         entries = history_manager.history
+        query = self.history_search.text().strip().lower() if hasattr(self, "history_search") else ""
+        mode_filter = self.mode_filter_combo.currentData() if hasattr(self, "mode_filter_combo") else "all"
+
+        filtered_entries = []
+        for entry in entries:
+            if mode_filter and mode_filter != "all" and entry.get("mode") != mode_filter:
+                continue
+            if query:
+                haystack = f"{entry.get('title', '')} {entry.get('uploader', '')} {entry.get('video_id', '')}".lower()
+                if query not in haystack:
+                    continue
+            filtered_entries.append(entry)
+
         if not entries:
             empty_card = CardWidget(self.files_container)
             el = QVBoxLayout(empty_card)
@@ -413,38 +437,47 @@ class HistoryView(QWidget):
             el.addWidget(lbl, alignment=Qt.AlignmentFlag.AlignCenter)
             self.files_items_layout.addWidget(empty_card)
             self.clear_all_btn.setEnabled(False)
+        elif not filtered_entries:
+            empty_card = CardWidget(self.files_container)
+            el = QVBoxLayout(empty_card)
+            el.setContentsMargins(40, 40, 40, 40)
+            lbl = SubtitleLabel("Sin coincidencias para tu búsqueda", empty_card)
+            el.addWidget(lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+            self.files_items_layout.addWidget(empty_card)
+            self.clear_all_btn.setEnabled(True)
         else:
             self.clear_all_btn.setEnabled(True)
-            for entry in entries:
+            for entry in filtered_entries:
                 card = HistoryItemCard(entry, self.files_container)
                 card.file_deleted.connect(self.reload_history)
                 card.file_deleted.connect(self.file_deleted.emit)
-                card.play_internal_requested.connect(self.play_internal_requested.emit)
                 self.files_items_layout.addWidget(card)
 
         self.files_items_layout.addStretch()
 
-    def reload_archive(self):
-        """Busca y carga todas las entradas de archivos download_archive.txt."""
+    def reload_archive(self, force_disk: bool = True):
+        """Busca y carga todas las entradas de archivos download_archive.txt (con caché en memoria)."""
         while self.archive_items_layout.count() > 0:
             child = self.archive_items_layout.takeAt(0)
             if child.widget():
                 child.widget().deleteLater()
 
-        download_base = Path(config_manager.get("download_dir", str(Path.home() / "Downloads" / "Downfry")))
-        archive_files = list(download_base.glob("**/download_archive.txt"))
+        if force_disk or not self._archive_entries_cache:
+            download_base = Path(config_manager.get("download_dir", str(Path.home() / "Downloads" / "Downfry")))
+            archive_files = list(download_base.glob("**/download_archive.txt")) if download_base.exists() else []
+            entries_found = []
+            for af in archive_files:
+                try:
+                    lines = af.read_text(encoding="utf-8").splitlines()
+                    for line in lines:
+                        line_s = line.strip()
+                        if line_s:
+                            entries_found.append((line_s, af))
+                except Exception:
+                    pass
+            self._archive_entries_cache = entries_found
 
-        entries_found = []
-        for af in archive_files:
-            try:
-                lines = af.read_text(encoding="utf-8").splitlines()
-                for line in lines:
-                    line_s = line.strip()
-                    if line_s:
-                        entries_found.append((line_s, af))
-            except Exception:
-                pass
-
+        entries_found = self._archive_entries_cache
         if not entries_found:
             empty_card = CardWidget(self.archive_container)
             el = QVBoxLayout(empty_card)
@@ -466,13 +499,13 @@ class HistoryView(QWidget):
                     if (search_query not in rec.lower()) and (search_query not in title.lower()):
                         continue
                 card = ArchiveEntryCard(rec, af, self.archive_container)
-                card.entry_cleared.connect(self.reload_archive)
+                card.entry_cleared.connect(lambda: self.reload_archive(force_disk=True))
                 self.archive_items_layout.addWidget(card)
 
         self.archive_items_layout.addStretch()
 
     def _filter_archive(self):
-        self.reload_archive()
+        self._archive_search_timer.start()
 
     def _on_clear_history(self):
         history_manager.clear()

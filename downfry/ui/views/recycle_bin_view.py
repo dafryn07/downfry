@@ -150,8 +150,14 @@ class RecycleBinView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("RecycleBinView")
+        self._trash_items_cache: list = []
+        self._trash_stats_cache: tuple = (0, "0.0 B")
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(lambda: self.reload_trash(force_disk=False))
         self._init_ui()
-        self.reload_trash()
+        self.reload_trash(force_disk=True)
 
     def _init_ui(self):
         self.main_layout = QVBoxLayout(self)
@@ -203,16 +209,20 @@ class RecycleBinView(QWidget):
         self.scroll.setWidget(self.container)
         self.main_layout.addWidget(self.scroll)
 
-    def reload_trash(self):
+    def reload_trash(self, force_disk: bool = True):
         while self.items_layout.count():
             item = self.items_layout.takeAt(0)
             widget = item.widget()
             if widget:
                 widget.deleteLater()
 
-        items = RecycleBinManager.get_items()
+        if force_disk:
+            self._trash_items_cache = RecycleBinManager.get_items()
+            self._trash_stats_cache = RecycleBinManager.get_trash_stats()
+
+        items = self._trash_items_cache
         count = len(items)
-        _, size_str = RecycleBinManager.get_trash_stats()
+        _, size_str = self._trash_stats_cache
         retention = config_manager.get("recycle_bin_retention", "7d")
 
         retention_text_map = {
@@ -263,10 +273,10 @@ class RecycleBinView(QWidget):
         self.items_layout.addStretch()
 
     def _on_search_changed(self, text: str):
-        self.reload_trash()
+        self._search_timer.start()
 
     def _on_item_action(self):
-        self.reload_trash()
+        self.reload_trash(force_disk=True)
         self.item_restored.emit()
 
     def _on_open_folder(self):

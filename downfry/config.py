@@ -4,6 +4,9 @@ import shutil
 import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional
+from downfry.utils.logging_setup import get_logger
+
+logger = get_logger("config")
 
 APPDATA_DIR = Path(os.getenv("APPDATA", Path.home())) / "Downfry"
 CONFIG_FILE = APPDATA_DIR / "config.json"
@@ -33,6 +36,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "use_archive": True,
     "check_duplicates": True,
     "recycle_bin_retention": "7d",  # "24h", "3d", "7d", "14d", "30d", "60d", "90d", "never"
+    "max_concurrent_downloads": 1,  # 1 (secuencial) a 5 simultáneas
+    "filename_template": "{title} [{quality}] - {channel}",
 }
 
 
@@ -65,7 +70,7 @@ class ConfigManager:
                         cfg.update(data)
                         return cfg
             except Exception as e:
-                print(f"[ConfigManager] Error leyendo {target.name}: {e}")
+                logger.warning("[ConfigManager] Error leyendo %s: %s", target.name, e)
                 if target == CONFIG_FILE and CONFIG_FILE_BAK.exists():
                     try:
                         with open(CONFIG_FILE_BAK, "r", encoding="utf-8") as f:
@@ -94,7 +99,7 @@ class ConfigManager:
 
                 os.replace(tmp_file, CONFIG_FILE)
             except Exception as e:
-                print(f"[ConfigManager] Error guardando config: {e}")
+                logger.error("[ConfigManager] Error guardando config: %s", e)
                 if tmp_file.exists():
                     try:
                         tmp_file.unlink()
@@ -153,11 +158,11 @@ class HistoryManager:
                 return data
             return None
         except Exception as e:
-            print(f"[HistoryManager] Aviso al parsear {path.name}: {e}. Intentando autoreparación...")
+            logger.warning("[HistoryManager] Aviso al parsear %s: %s. Intentando autoreparación...", path.name, e)
             try:
                 repaired = self._attempt_json_repair(content)
                 if repaired is not None:
-                    print(f"[HistoryManager] Historial recuperado con éxito: {len(repaired)} entradas.")
+                    logger.info("[HistoryManager] Historial recuperado con éxito: %d entradas.", len(repaired))
                     return repaired
             except Exception:
                 pass
@@ -200,7 +205,7 @@ class HistoryManager:
 
         # 2. Si falló o está corrupto, cargar el respaldo .bak
         if HISTORY_FILE_BAK.exists():
-            print("[HistoryManager] Restaurando historial desde copia de seguridad .bak...")
+            logger.warning("[HistoryManager] Restaurando historial desde copia de seguridad .bak...")
             bak_data = self._try_read_json(HISTORY_FILE_BAK)
             if bak_data is not None:
                 # Restaurar el archivo principal con los datos del backup
@@ -230,7 +235,7 @@ class HistoryManager:
 
                 os.replace(tmp_file, HISTORY_FILE)
             except Exception as e:
-                print(f"[HistoryManager] Error guardando historial: {e}")
+                logger.error("[HistoryManager] Error guardando historial: %s", e)
                 if tmp_file.exists():
                     try:
                         tmp_file.unlink()
@@ -309,7 +314,7 @@ def record_archive_title(video_id: str, title: str):
                 os.fsync(f.fileno())
             os.replace(tmp_f, ARCHIVE_TITLES_FILE)
         except Exception as e:
-            print(f"[record_archive_title] Error: {e}")
+            logger.warning("[record_archive_title] Error: %s", e)
 
 
 def get_archive_title(video_id: str) -> Optional[str]:

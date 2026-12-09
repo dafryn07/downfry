@@ -1,39 +1,23 @@
-import re
-import yt_dlp
-from pathlib import Path
 from typing import Dict, Any, Optional, List
 from downfry.core.classifier import classify_youtube_url, UrlType
+from downfry.core.ytdlp_client import (
+    ANSI_RE,
+    CLIENT_FALLBACK_CHAIN,
+    _SilentYdlLogger,
+    clean_ansi,
+    extract_with_fallback,
+    get_cookieless_client_args,
+)
 
-ANSI_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-
-def clean_ansi(text: str) -> str:
-    return ANSI_RE.sub("", str(text)).strip()
-
-# Clientes optimizados inmunes al bloqueo anti-bot sin cookies y con soporte completo DASH (1080p, 4K, etc.)
-CLIENT_FALLBACK_CHAIN = [
-    ["android_vr", "web_embedded"],
-    ["ios", "web_embedded"],
-    ["tv", "web_embedded"],
-    ["default"],
+__all__ = [
+    "ANSI_RE",
+    "CLIENT_FALLBACK_CHAIN",
+    "_SilentYdlLogger",
+    "clean_ansi",
+    "get_cookieless_client_args",
+    "get_effective_resolution",
+    "MetadataExtractor",
 ]
-
-
-class _SilentYdlLogger:
-    """Logger para YoutubeDL que silencia mensajes de depuración/advertencia durante fallbacks."""
-    def __init__(self):
-        self.messages: List[str] = []
-
-    def debug(self, msg: str):
-        pass
-
-    def info(self, msg: str):
-        pass
-
-    def warning(self, msg: str):
-        pass
-
-    def error(self, msg: str):
-        self.messages.append(str(msg))
 
 
 def get_effective_resolution(width: Any, height: Any) -> Optional[int]:
@@ -52,11 +36,6 @@ def get_effective_resolution(width: Any, height: Any) -> Optional[int]:
     if eff == 1088:
         return 1080
     return eff
-
-
-def get_cookieless_client_args() -> Dict[str, Any]:
-    """Argumentos de extractor por defecto para solicitudes sin cookies."""
-    return {"youtube": {"player_client": CLIENT_FALLBACK_CHAIN[0]}}
 
 
 class MetadataExtractor:
@@ -79,65 +58,27 @@ class MetadataExtractor:
         opts = cls.get_ydl_base_opts()
 
         if url_type in (UrlType.PLAYLIST, UrlType.CHANNEL):
-            pl_opts = opts.copy()
+            pl_opts = dict(opts)
             pl_opts["extract_flat"] = "in_playlist"
-            pl_info = None
-            pl_last_err = None
-            for clients in CLIENT_FALLBACK_CHAIN:
-                try_opts = pl_opts.copy()
-                if clients != ["default"]:
-                    try_opts["extractor_args"] = {
-                        "youtube": {
-                            "lang": ["es"],
-                            "player_client": clients,
-                        }
-                    }
-                try:
-                    with yt_dlp.YoutubeDL(try_opts) as ydl:
-                        cand = ydl.extract_info(target_url, download=False)
-                    if cand:
-                        cand["_working_client"] = clients
-                        pl_info = cand
-                        break
-                except Exception as e:
-                    pl_last_err = e
-                    continue
+            pl_info, pl_last_err = extract_with_fallback(target_url, pl_opts, require_formats=False)
 
             if pl_info:
                 return cls._normalize_info(pl_info, url_type, meta)
-            elif pl_last_err:
+            if pl_last_err:
                 err_str = clean_ansi(str(pl_last_err)).lower()
-                if meta.get("is_private_system_playlist") or any(k in err_str for k in ("private", "sign in", "login", "episodes for later")) or any(k in target_url for k in ("list=wl", "list=ll", "list=se", "list=lm")):
+                if (
+                    meta.get("is_private_system_playlist")
+                    or any(k in err_str for k in ("private", "sign in", "login", "episodes for later"))
+                    or any(k in target_url for k in ("list=wl", "list=ll", "list=se", "list=lm"))
+                ):
                     raise ValueError(
                         "Esta lista de reproducción es privada del sistema de YouTube ('Ver más tarde', 'Episodes for later' o 'Videos que me gustan'). "
                         "Para descargarla, por favor cambia su visibilidad a 'Oculta / No listada' (Unlisted) o crea una lista pública."
                     )
                 raise ValueError(clean_ansi(pl_last_err))
 
-        # Para videos individuales, Shorts o Directos: usar cadena anti-bot
-        info = None
-        last_err = None
-        for clients in CLIENT_FALLBACK_CHAIN:
-            try_opts = opts.copy()
-            if clients != ["default"]:
-                try_opts["extractor_args"] = {
-                    "youtube": {
-                        "lang": ["es"],
-                        "player_client": clients,
-                    }
-                }
-            try:
-                with yt_dlp.YoutubeDL(try_opts) as ydl:
-                    cand = ydl.extract_info(target_url, download=False)
-                # Verificar que realmente trajo formatos de video/audio
-                if cand and (cand.get("formats") or cand.get("url")):
-                    cand["_working_client"] = clients
-                    info = cand
-                    break
-            except Exception as e:
-                last_err = e
-                continue
-
+        # Para videos individuales, Shorts o Directos: usar cadena anti-bot con validación de formatos
+        info, last_err = extract_with_fallback(target_url, opts, require_formats=True)
         if info is None:
             raise ValueError(clean_ansi(last_err or "No se pudo extraer información del enlace."))
 

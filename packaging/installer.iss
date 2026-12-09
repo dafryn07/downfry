@@ -2,9 +2,9 @@
 ; Genera el instalador oficial Downfry_Setup.exe
 
 #define MyAppName "Downfry"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "0.1.0-beta.1"
 #define MyAppPublisher "Downfry Team"
-#define MyAppURL "https://github.com/Downfry"
+#define MyAppURL "https://github.com/dafryn07/downfry"
 #define MyAppExeName "Downfry.exe"
 
 [Setup]

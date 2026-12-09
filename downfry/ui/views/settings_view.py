@@ -1,5 +1,5 @@
 from pathlib import Path
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -11,14 +11,11 @@ from PyQt6.QtWidgets import (
 from qfluentwidgets import (
     TitleLabel,
     SubtitleLabel,
-    BodyLabel,
     CaptionLabel,
     CardWidget,
     LineEdit,
     PushButton,
-    PrimaryPushButton,
     ComboBox,
-    CheckBox,
     SwitchButton,
     MessageBox,
     InfoBar,
@@ -29,7 +26,11 @@ from qfluentwidgets import (
 )
 import yt_dlp
 import subprocess
+from downfry import __version__
 from downfry.config import config_manager
+from downfry.ui.components.filename_template_editor import FilenameTemplateEditor
+from downfry.utils.formatting import open_in_explorer
+from downfry.utils.logging_setup import get_logs_dir
 
 
 class UpdateYtDlpThread(QThread):
@@ -222,6 +223,11 @@ class SettingsView(QWidget):
 
         layout.addWidget(meta_card)
 
+        # Formato personalizable de nombres de archivo
+        self.template_editor = FilenameTemplateEditor(container)
+        self.template_editor.template_changed.connect(self._on_filename_template_changed)
+        layout.addWidget(self.template_editor)
+
         # 5. Papelera de reciclaje y retención
         recycle_card = CardWidget(self)
         rc_layout = QVBoxLayout(recycle_card)
@@ -298,7 +304,7 @@ class SettingsView(QWidget):
         self.speed_input.setFixedWidth(120)
         curr_spd = config_manager.get("speed_limit_value", 0)
         self.speed_input.setText(str(curr_spd) if curr_spd else "")
-        self.speed_input.textChanged.connect(self._on_speed_limit_changed)
+        self.speed_input.editingFinished.connect(self._on_speed_limit_finished)
 
         self.speed_unit_combo = ComboBox(speed_card)
         self.speed_unit_combo.setFixedWidth(100)
@@ -316,22 +322,57 @@ class SettingsView(QWidget):
 
         layout.addWidget(speed_card)
 
-        # 5. Motor yt-dlp y Actualizador
+        # Descargas simultáneas máximas
+        conc_card = CardWidget(container)
+        cc_layout = QHBoxLayout(conc_card)
+        cc_layout.setContentsMargins(16, 14, 16, 14)
+
+        cc_info = QVBoxLayout()
+        cc_title = SubtitleLabel("Descargas simultáneas máximas", conc_card)
+        cc_desc = CaptionLabel(
+            "Controla cuántas descargas corren a la vez en la cola (1 = secuencial recomendado para evitar bloqueos).",
+            conc_card,
+        )
+        cc_desc.setStyleSheet("color: #888888;")
+        cc_info.addWidget(cc_title)
+        cc_info.addWidget(cc_desc)
+        cc_layout.addLayout(cc_info, stretch=1)
+
+        self.concurrent_combo = ComboBox(conc_card)
+        self.concurrent_combo.setFixedWidth(160)
+        self.concurrent_combo.addItem("1 (Secuencial)", userData=1)
+        for n in (2, 3, 4, 5):
+            self.concurrent_combo.addItem(f"{n} simultáneas", userData=n)
+        curr_conc = int(config_manager.get("max_concurrent_downloads", 1) or 1)
+        idx_c = self.concurrent_combo.findData(max(1, min(5, curr_conc)))
+        if idx_c >= 0:
+            self.concurrent_combo.setCurrentIndex(idx_c)
+        self.concurrent_combo.currentIndexChanged.connect(self._on_concurrent_changed)
+        cc_layout.addWidget(self.concurrent_combo)
+
+        layout.addWidget(conc_card)
+
+        # 5. Motor yt-dlp, Logs y Actualizador
         ytdlp_card = CardWidget(self)
         yd_layout = QHBoxLayout(ytdlp_card)
         yd_layout.setContentsMargins(16, 14, 16, 14)
 
         yd_info = QVBoxLayout()
-        yd_title = SubtitleLabel("Motor yt-dlp", ytdlp_card)
+        yd_title = SubtitleLabel("Motor yt-dlp y Diagnóstico", ytdlp_card)
         try:
             ver = yt_dlp.version.__version__
         except Exception:
             ver = "Instalado"
-        self.ver_label = CaptionLabel(f"Versión actual: {ver}", ytdlp_card)
+        self.ver_label = CaptionLabel(f"Downfry v{__version__}  •  yt-dlp: {ver}", ytdlp_card)
         self.ver_label.setStyleSheet("color: #888888;")
         yd_info.addWidget(yd_title)
         yd_info.addWidget(self.ver_label)
         yd_layout.addLayout(yd_info, stretch=1)
+
+        self.open_logs_btn = PushButton(FIF.FOLDER, "Abrir logs", ytdlp_card)
+        self.open_logs_btn.setMinimumWidth(120)
+        self.open_logs_btn.clicked.connect(self._on_open_logs_folder)
+        yd_layout.addWidget(self.open_logs_btn)
 
         self.update_btn = PushButton(FIF.SYNC, "Actualizar motor", ytdlp_card)
         self.update_btn.setMinimumWidth(155)
@@ -343,6 +384,35 @@ class SettingsView(QWidget):
 
         scroll.setWidget(container)
         outer_layout.addWidget(scroll)
+
+    def _on_filename_template_changed(self, template: str):
+        config_manager.set("filename_template", template)
+        InfoBar.success(
+            title="Formato guardado",
+            content="Plantilla de nombres de archivo actualizada.",
+            position=InfoBarPosition.TOP,
+            duration=2500,
+            parent=self.window(),
+        )
+
+    def _on_speed_limit_finished(self):
+        self._on_speed_limit_changed(self.speed_input.text())
+
+    def _on_concurrent_changed(self, idx: int):
+        val = self.concurrent_combo.currentData() or 1
+        config_manager.set("max_concurrent_downloads", int(val))
+        InfoBar.success(
+            title="Ajuste guardado",
+            content=f"Límite de descargas simultáneas actualizado a {val}.",
+            position=InfoBarPosition.TOP,
+            duration=2500,
+            parent=self.window(),
+        )
+
+    def _on_open_logs_folder(self):
+        logs_dir = get_logs_dir()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        open_in_explorer(str(logs_dir))
 
     def _on_speed_limit_changed(self, text: str):
         try:
@@ -483,7 +553,7 @@ class SettingsView(QWidget):
             try:
                 import importlib
                 importlib.reload(yt_dlp.version)
-                self.ver_label.setText(f"Versión actual: {yt_dlp.version.__version__}")
+                self.ver_label.setText(f"Downfry v{__version__}  •  yt-dlp: {yt_dlp.version.__version__}")
             except Exception:
                 pass
         else:

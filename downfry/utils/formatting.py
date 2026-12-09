@@ -1,9 +1,13 @@
 import os
 import re
+import sys
 import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, Union
+from downfry.utils.logging_setup import get_logger
+
+logger = get_logger("formatting")
 
 SPANISH_MONTHS = {
     1: "01 - Enero",
@@ -211,7 +215,7 @@ def apply_publication_timestamps(filepath: Union[str, Path], pub_timestamp: Opti
     try:
         os.utime(norm_path, (pub_timestamp, pub_timestamp))
     except Exception as e:
-        print(f"[Formatting] Error en os.utime para {norm_path}: {e}")
+        logger.warning("[Formatting] Error en os.utime para %s: %s", norm_path, e)
 
     # 2. Windows NTFS: Fecha de creación + Fecha de modificación + Fecha de acceso
     if os.name == "nt":
@@ -244,7 +248,7 @@ def apply_publication_timestamps(filepath: Union[str, Path], pub_timestamp: Opti
                 finally:
                     kernel32.CloseHandle(handle)
         except Exception as e:
-            print(f"[Formatting] Error en SetFileTime Windows para {norm_path}: {e}")
+            logger.warning("[Formatting] Error en SetFileTime Windows para %s: %s", norm_path, e)
 
     return True
 
@@ -295,14 +299,19 @@ def open_in_explorer(filepath: str) -> bool:
 
 
 def open_file(filepath: str) -> bool:
-    """Abre el archivo con el reproductor o aplicación predeterminada de Windows."""
+    """Abre el archivo con el reproductor o aplicación predeterminada del sistema."""
     if not filepath:
         return False
     norm = os.path.normpath(str(filepath))
     try:
         if os.path.exists(norm):
-            os.startfile(norm)
+            if os.name == "nt":
+                os.startfile(norm)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", norm])
+            else:
+                subprocess.Popen(["xdg-open", norm])
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("[Formatting] No se pudo abrir el archivo %s: %s", norm, e)
     return False

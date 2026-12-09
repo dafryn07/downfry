@@ -8,7 +8,6 @@ from PyQt6.QtWidgets import (
     QApplication,
 )
 from qfluentwidgets import (
-    SubtitleLabel,
     TitleLabel,
     BodyLabel,
     LineEdit,
@@ -22,8 +21,6 @@ from qfluentwidgets import (
 )
 from downfry.core.extractor import MetadataExtractor
 from downfry.core.classifier import classify_youtube_url, UrlType
-from downfry.core.organizer import PathOrganizer
-from downfry.utils.formatting import sanitize_filename
 from downfry.ui.components.video_card import VideoCard
 from downfry.ui.components.options_dialog import DownloadOptionsDialog
 from downfry.ui.components.duplicate_dialog import DuplicateWarningDialog
@@ -211,6 +208,7 @@ class HomeView(QWidget):
         dialog = DownloadOptionsDialog(self.current_info, parent=self.window())
         if dialog.exec():
             options = dialog.get_options()
+            dialog.save_preferences(options)
             url = self.url_input.text().strip()
             info_to_pass = self.current_info.copy()
 

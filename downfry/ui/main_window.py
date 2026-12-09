@@ -1,14 +1,10 @@
-from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QApplication
 from qfluentwidgets import (
     FluentWindow,
     NavigationItemPosition,
     FluentIcon as FIF,
     setTheme,
     Theme,
-    InfoBar,
-    InfoBarPosition,
 )
 from downfry.config import config_manager
 from downfry.ui.views.home_view import HomeView
@@ -16,8 +12,6 @@ from downfry.ui.views.queue_view import QueueView
 from downfry.ui.views.history_view import HistoryView
 from downfry.ui.views.recycle_bin_view import RecycleBinView
 from downfry.ui.views.settings_view import SettingsView
-from downfry.ui.views.library_view import LibraryView
-from downfry.ui.views.player_view import PlayerView
 
 
 class MainWindow(FluentWindow):
@@ -57,8 +51,6 @@ class MainWindow(FluentWindow):
     def _init_sub_interfaces(self):
         self.home_view = HomeView(self)
         self.queue_view = QueueView(self)
-        self.library_view = LibraryView(self)
-        self.player_view = PlayerView(self)
         self.history_view = HistoryView(self)
         self.recycle_view = RecycleBinView(self)
         self.settings_view = SettingsView(self)
@@ -66,12 +58,6 @@ class MainWindow(FluentWindow):
         # Conectar el inicio de descarga desde Home a la Cola
         self.home_view.start_download_requested.connect(self._on_start_download)
         self.queue_view.download_finished.connect(self.history_view.reload_history)
-        self.queue_view.download_finished.connect(self.library_view.reload_library)
-
-        # Conectar navegación de reproducción de la Biblioteca e Historial al Reproductor
-        self.library_view.play_video_requested.connect(self._on_play_video)
-        self.history_view.play_internal_requested.connect(self._on_play_history_video)
-        self.player_view.progress_updated.connect(self._on_player_progress_updated)
 
         # Sincronización cruzada de papelera e historial
         self.history_view.file_deleted.connect(self.recycle_view.reload_trash)
@@ -97,23 +83,7 @@ class MainWindow(FluentWindow):
             NavigationItemPosition.TOP,
         )
 
-        # 3. Biblioteca Offline (Estilo YouTube)
-        self.addSubInterface(
-            self.library_view,
-            FIF.VIDEO,
-            "Explorar",
-            NavigationItemPosition.TOP,
-        )
-
-        # 4. Reproductor Integrado
-        self.addSubInterface(
-            self.player_view,
-            FIF.PLAY,
-            "Reproductor",
-            NavigationItemPosition.TOP,
-        )
-
-        # 5. Historial
+        # 3. Historial
         self.addSubInterface(
             self.history_view,
             FIF.FOLDER,
@@ -121,7 +91,7 @@ class MainWindow(FluentWindow):
             NavigationItemPosition.TOP,
         )
 
-        # 6. Papelera de reciclaje
+        # 4. Papelera de reciclaje
         self.addSubInterface(
             self.recycle_view,
             FIF.DELETE,
@@ -129,7 +99,7 @@ class MainWindow(FluentWindow):
             NavigationItemPosition.TOP,
         )
 
-        # 7. Configuración (abajo)
+        # 5. Configuración (abajo)
         self.addSubInterface(
             self.settings_view,
             FIF.SETTING,
@@ -143,43 +113,30 @@ class MainWindow(FluentWindow):
         # Cambiar automáticamente a la vista de descargas para ver el progreso
         self.switchTo(self.queue_view)
 
-    def _on_play_video(self, item: dict, queue: list = None):
-        """Cambia a la vista del reproductor y carga el video."""
-        self.switchTo(self.player_view)
-        self.player_view.load_and_play(item, queue or [item])
-
-    def _on_play_history_video(self, entry: dict):
-        """Reproduce un elemento seleccionado desde el historial."""
-        self.switchTo(self.player_view)
-        self.player_view.load_and_play(entry, [entry])
-
-    def _on_player_progress_updated(self, filepath: str, pos_sec: float, dur_sec: float):
-        """Actualiza la barra de progreso en vivo en las tarjetas de la biblioteca."""
-        ratio = min(1.0, max(0.0, pos_sec / dur_sec)) if dur_sec > 0 else 0.0
-        completed = (ratio >= 0.95) or (dur_sec > 0 and (dur_sec - pos_sec) <= 10.0)
-        self.library_view.update_card_progress(video_id="", filepath=filepath, ratio=ratio, completed=completed)
-
     def closeEvent(self, event):
-        """Previene el cierre abrupto si hay descargas activas en curso y pausa la reproducción."""
-        if hasattr(self, "player_view") and hasattr(self.player_view, "pause_playback"):
-            try:
-                self.player_view.pause_playback()
-            except Exception:
-                pass
-
-        active = [w for w in getattr(self.queue_view, "active_workers", []) if w.isRunning()]
-        if active:
+        """Previene el cierre abrupto si hay descargas activas o en cola."""
+        active_count = (
+            self.queue_view.has_active_or_pending()
+            if hasattr(self.queue_view, "has_active_or_pending")
+            else len([w for w in getattr(self.queue_view, "active_workers", []) if w.isRunning()])
+        )
+        if active_count > 0:
             from qfluentwidgets import MessageBox
             w = MessageBox(
                 "¿Cancelar descargas y salir?",
-                f"Hay {len(active)} descarga(s) activa(s) en curso.\n\nSi sales ahora se cancelarán las descargas incompletas.",
+                f"Hay {active_count} descarga(s) activa(s) o en cola.\n\nSi sales ahora se cancelarán las descargas incompletas.",
                 self,
             )
             w.yesButton.setText("Sí, cancelar y salir")
             w.cancelButton.setText("Continuar descargando")
             if w.exec():
-                for worker in active:
-                    worker.cancel()
+                if hasattr(self.queue_view, "cancel_all_and_wait"):
+                    self.queue_view.cancel_all_and_wait(3000)
+                else:
+                    for worker in getattr(self.queue_view, "active_workers", []):
+                        if worker.isRunning():
+                            worker.cancel()
+                            worker.wait(3000)
                 event.accept()
             else:
                 event.ignore()

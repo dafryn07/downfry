@@ -2,7 +2,6 @@ from typing import Dict, Any, Optional
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QPixmap, QImage
 from PyQt6.QtWidgets import (
-    QWidget,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
@@ -13,7 +12,6 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     PrimaryPushButton,
-    PushButton,
     FluentIcon as FIF,
 )
 import requests
@@ -24,7 +22,9 @@ _PIXMAP_CACHE: Dict[str, QPixmap] = {}
 
 
 class ImageLoaderThread(QThread):
-    image_loaded = pyqtSignal(QPixmap)
+    """Carga imágenes remotas como QImage (seguro en hilos secundarios; QPixmap solo en GUI)."""
+
+    image_loaded = pyqtSignal(str, QImage)
 
     def __init__(self, url: str, parent=None):
         super().__init__(parent)
@@ -37,23 +37,14 @@ class ImageLoaderThread(QThread):
     def run(self):
         if not self.url or self._cancelled:
             return
-        if self.url in _PIXMAP_CACHE:
-            if not self._cancelled:
-                self.image_loaded.emit(_PIXMAP_CACHE[self.url])
-            return
         try:
             resp = requests.get(self.url, timeout=5)
             if self._cancelled:
                 return
             if resp.status_code == 200:
                 img = QImage()
-                if img.loadFromData(resp.content):
-                    pix = QPixmap.fromImage(img)
-                    if len(_PIXMAP_CACHE) > 50:
-                        _PIXMAP_CACHE.pop(next(iter(_PIXMAP_CACHE)))
-                    _PIXMAP_CACHE[self.url] = pix
-                    if not self._cancelled:
-                        self.image_loaded.emit(pix)
+                if img.loadFromData(resp.content) and not self._cancelled:
+                    self.image_loaded.emit(self.url, img)
         except Exception:
             pass
 
@@ -66,6 +57,7 @@ class VideoCard(CardWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.loader_thread: Optional[ImageLoaderThread] = None
+        self._current_thumb_url: str = ""
         self._init_ui()
 
     def _init_ui(self):
@@ -158,24 +150,41 @@ class VideoCard(CardWidget):
             date_info = f"  •  📅 {iso_date}" if upload_date_raw else ""
             self.info_label.setText(f"⏱️ {format_seconds(duration)}{date_info}{chapters_badge}")
 
-        # Cargar miniatura
+        # Cargar miniatura (caché de QPixmap siempre en hilo GUI)
+        self._current_thumb_url = thumbnail_url
         self.thumb_label.clear()
-        if thumbnail_url:
-            if self.loader_thread and self.loader_thread.isRunning():
-                self.loader_thread.cancel()
-                try:
-                    self.loader_thread.image_loaded.disconnect()
-                except Exception:
-                    pass
-            self.loader_thread = ImageLoaderThread(thumbnail_url, self)
-            self.loader_thread.finished.connect(self.loader_thread.deleteLater)
-            self.loader_thread.image_loaded.connect(self._on_image_loaded)
-            self.loader_thread.start()
+        if not thumbnail_url:
+            return
 
-    def _on_image_loaded(self, pixmap: QPixmap):
+        if thumbnail_url in _PIXMAP_CACHE:
+            self._apply_pixmap(_PIXMAP_CACHE[thumbnail_url])
+            return
+
+        if self.loader_thread and self.loader_thread.isRunning():
+            self.loader_thread.cancel()
+            try:
+                self.loader_thread.image_loaded.disconnect()
+            except Exception:
+                pass
+        self.loader_thread = ImageLoaderThread(thumbnail_url, self)
+        self.loader_thread.finished.connect(self.loader_thread.deleteLater)
+        self.loader_thread.image_loaded.connect(self._on_image_loaded)
+        self.loader_thread.start()
+
+    def _apply_pixmap(self, pixmap: QPixmap):
         scaled = pixmap.scaled(
             self.thumb_label.size(),
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
         self.thumb_label.setPixmap(scaled)
+
+    def _on_image_loaded(self, url: str, image: QImage):
+        if image.isNull():
+            return
+        pixmap = QPixmap.fromImage(image)
+        if len(_PIXMAP_CACHE) > 50:
+            _PIXMAP_CACHE.pop(next(iter(_PIXMAP_CACHE)))
+        _PIXMAP_CACHE[url] = pixmap
+        if url == self._current_thumb_url:
+            self._apply_pixmap(pixmap)
