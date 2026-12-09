@@ -150,7 +150,7 @@ class TestFilenameTemplate(IsolatedConfigTestCase):
         self.assertIsNotNone(find_existing_download("NO_ID_2", "Clase Cuatro", str(self._test_temp_dir)))
 
         # Episodio diferente NO debe dar falso positivo con prefijo numérico o de duración
-        ep1 = Path(r"C:\Downloads\01 - Curso Python - Episodio 1 [1080p] - Profe.mp4")
+        ep1 = Path("Downloads") / "01 - Curso Python - Episodio 1 [1080p] - Profe.mp4"
         self.assertIsNone(
             DownloadWorker._is_item_already_on_disk("Curso Python - Episodio 2", "OTHER_ID", [ep1])
         )

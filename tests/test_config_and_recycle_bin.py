@@ -1,3 +1,4 @@
+from pathlib import Path
 import json
 import time
 
@@ -56,7 +57,7 @@ class TestConfigAndRecycleBin(IsolatedConfigTestCase):
         raw_entries = [
             {
                 "title": "Video de prueba",
-                "filepath": r"C:\Descargas\2022-10-19 - Video [720p] - Canal.mp4",
+                "filepath": str(Path("Descargas") / "2022-10-19 - Video [720p] - Canal.mp4"),
                 "quality": "disco",
                 "mode": "video",
             }

@@ -312,7 +312,7 @@ class TestDownloader(IsolatedConfigTestCase):
         self.assertFalse(any("PLTEST123" in a for a in pp_args))
 
     def test_episodic_channel_titles_not_false_positive(self):
-        ep1_file = Path(r"C:\Downloads\2024-01-01 - Curso de Python Desde Cero - Episodio 1 [1080p] - Profe.mp4")
+        ep1_file = Path("Downloads") / "2024-01-01 - Curso de Python Desde Cero - Episodio 1 [1080p] - Profe.mp4"
         existing = [ep1_file]
 
         self.assertIsNotNone(
@@ -323,7 +323,7 @@ class TestDownloader(IsolatedConfigTestCase):
         )
 
     def test_claimed_disk_files_prevents_false_skips(self):
-        ep1_file = Path(r"C:\Downloads\2024-01-01 - Curso - Episodio 1 [1080p] - Canal.mp4")
+        ep1_file = Path("Downloads") / "2024-01-01 - Curso - Episodio 1 [1080p] - Canal.mp4"
         existing = [ep1_file]
         claimed = set()
 
@@ -335,8 +335,8 @@ class TestDownloader(IsolatedConfigTestCase):
         self.assertIsNone(match2)
 
     def test_duplicate_detection_new_and_legacy_formats(self):
-        new_file = Path(r"C:\Downloads\Curso Python [1080p] - Canal.mp4")
-        old_file = Path(r"C:\Downloads\2024-05-10 - Curso Docker [1080p] - Canal.mp4")
+        new_file = Path("Downloads") / "Curso Python [1080p] - Canal.mp4"
+        old_file = Path("Downloads") / "2024-05-10 - Curso Docker [1080p] - Canal.mp4"
         files = [new_file, old_file]
 
         self.assertEqual(DownloadWorker._is_item_already_on_disk("Curso Python", None, files), new_file)

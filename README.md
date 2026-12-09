@@ -1,9 +1,24 @@
 # 🍟 Downfry — YouTube Media Downloader para Windows 11 (`v0.1.0-beta.1`)
 
-[![GitHub Release](https://img.shields.io/github/v/release/dafryn07/downfry?include_prereleases&style=flat-square&color=00C896)](https://github.com/dafryn07/downfry/releases)
+[![GitHub Release](https://img.shields.io/github/v/release/dafryn07/downfry?include_prereleases&style=flat-square&color=00C896)](https://github.com/dafryn07/downfry/releases/tag/v0.1.0-beta.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-00A8E8.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(64--bit)-blue?style=flat-square)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-blue?style=flat-square)](#)
+
+---
+
+## ⬇️ Descarga Rápida para Windows (Portable con `Downfry.exe`)
+
+👉 **[Ir a la descarga de Downfry v0.1.0-beta.1](https://github.com/dafryn07/downfry/releases/tag/v0.1.0-beta.1)**  
+📋 **[Ver todos los Releases](https://github.com/dafryn07/downfry/releases)**
+
+1. En la página del Release, baja a la sección **Assets** y descarga **`Downfry-v0.1.0-beta.1-Windows-Portable.zip`**.
+2. Haz clic derecho sobre el `.zip` y elige **Extraer todo...** en cualquier carpeta.
+3. Abre la carpeta extraída y haz doble clic en **`Downfry.exe`**. *(No necesitas instalar Python ni FFmpeg.)*
+
+> **⚠️ Importante:** **No** uses el botón verde **`<> Code → Download ZIP`** de arriba si solo quieres usar el programa — ese ZIP únicamente descarga el código fuente (`.py`) y **no incluye `Downfry.exe`**.
+
+---
 
 Una aplicación de escritorio moderna y fluida para **Windows 10 y Windows 11** diseñada con **Fluent Design 2** (Mica, acrílico, temas claro/oscuro sincronizados con el color de énfasis de Windows).
 
@@ -58,23 +73,14 @@ Al descargar **canales completos**, Downfry organiza el contenido automáticamen
 
 ---
 
-## 🚀 Instalación y Uso
+## 🛠️ Ejecución desde Código Fuente (Desarrolladores)
 
-### Opción 1: Versión Portable (Recomendada para Usuarios)
-1. Descarga el archivo `Downfry-v0.1.0-beta.1-Windows-Portable.zip` desde la sección de [Releases](https://github.com/dafryn07/downfry/releases).
-2. Descomprímelo en cualquier carpeta de tu disco.
-3. Ejecuta `Downfry.exe`. No requiere instalación de Python.
-
----
-
-### Opción 2: Ejecución desde Código Fuente (Desarrolladores)
-
-#### Requisitos del Sistema:
+### Requisitos del Sistema
 - **Sistema Operativo**: Windows 10 u 11 (64-bit) o distribuciones Linux recientes.
 - **Python**: Versión 3.11 o superior (recomendado 3.12).
 - **FFmpeg**: Se detecta en el sistema o se utiliza `imageio-ffmpeg` incluido.
 
-#### Pasos:
+### Pasos
 1. Clona el repositorio:
    ```bash
    git clone https://github.com/dafryn07/downfry.git
@@ -121,7 +127,7 @@ El ejecutable se generará en `dist/Downfry/` y el paquete comprimido en `dist/D
 
 ---
 
-## 🛠️ Tecnologías Utilizadas
+## 🔧 Tecnologías Utilizadas
 
 - **Interfaz Gráfica**: [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) + [PyQt6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt6-Fluent-Widgets)
 - **Motor de Descarga**: [yt-dlp](https://github.com/yt-dlp/yt-dlp) + [mutagen](https://github.com/quodlibet/mutagen)

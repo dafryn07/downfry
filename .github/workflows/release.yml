@@ -39,7 +39,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
             sudo apt-get update
-            sudo apt-get install -y ffmpeg libgl1 libegl1 libxkbcommon-x11-0 libpulse0 libxcb-cursor0 xvfb
+            sudo apt-get install -y ffmpeg libgl1 libegl1 libxkbcommon-x11-0 libpulse0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 libfontconfig1 libdbus-1-3 xvfb
 
       - name: Install Python dependencies
         run: |
@@ -58,6 +58,8 @@ jobs:
 
       - name: Run unit tests (Linux with xvfb)
         if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           xvfb-run -a python -m unittest discover -s tests -p "test_*.py" -v
 
