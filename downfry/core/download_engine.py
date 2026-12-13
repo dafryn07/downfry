@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
 import os
 import re
 import shutil
@@ -12,6 +12,7 @@ import requests
 import yt_dlp
 
 from downfry.config import config_manager, history_manager, record_archive_title
+from downfry.core.channel_catalog import ChannelCatalog, sync_channel_collections
 from downfry.core.classifier import UrlType, classify_youtube_url, normalize_channel_base_url
 from downfry.core.extractor import get_effective_resolution
 from downfry.core.organizer import PathOrganizer, titles_match_filename
@@ -93,9 +94,11 @@ def fetch_video_publish_date(url: str, session: Optional[requests.Session] = Non
 
 
 _PROTECTED_AVAILABILITY = {"subscriber_only", "premium_only", "needs_auth"}
-_PROTECTED_ERROR_MARKERS = (
+_DRM_ERROR_MARKERS = (
     "drm protected",
     "this video is drm",
+)
+_MEMBERS_ERROR_MARKERS = (
     "members-only",
     "members only",
     "join this channel",
@@ -109,6 +112,7 @@ _PROTECTED_ERROR_MARKERS = (
     "únete a este canal",
     "unete a este canal",
 )
+_PROTECTED_ERROR_MARKERS = _DRM_ERROR_MARKERS + _MEMBERS_ERROR_MARKERS
 
 
 def is_protected_entry(info: Optional[Dict[str, Any]]) -> bool:
@@ -117,6 +121,18 @@ def is_protected_entry(info: Optional[Dict[str, Any]]) -> bool:
         return False
     avail = str(info.get("availability") or "").strip().lower()
     return avail in _PROTECTED_AVAILABILITY
+
+
+def is_drm_error(err: Any) -> bool:
+    """Detecta errores de yt-dlp específicos de protección DRM."""
+    msg = clean_ansi(err).lower()
+    return any(marker in msg for marker in _DRM_ERROR_MARKERS)
+
+
+def is_members_only_error(err: Any) -> bool:
+    """Detecta errores de yt-dlp específicos de videos exclusivos para miembros."""
+    msg = clean_ansi(err).lower()
+    return any(marker in msg for marker in _MEMBERS_ERROR_MARKERS)
 
 
 def is_protected_or_members_error(err: Any) -> bool:
@@ -238,7 +254,7 @@ def detect_actual_quality_tag(info: Dict[str, Any], requested_quality: str, mode
 def build_format_spec(quality: str = "best", mode: str = "video") -> str:
     """Selector flexible con techo estricto para horizontal y vertical (Shorts, 21:9, 1:1, etc.)."""
     if mode == "audio":
-        return "bestaudio/best"
+        return "bestaudio/worst[acodec!=none]/best"
     if quality == "best":
         return "bestvideo*+bestaudio/best"
     target_res = quality.replace("p", "").strip()
@@ -315,10 +331,20 @@ def clone_ydl_opts(opts: Dict[str, Any]) -> Dict[str, Any]:
     return cloned
 
 
-def resolve_unique_stem(target_dir: Path, base_stem: str, ext: str) -> str:
-    """Si ya existe un archivo con el mismo nombre y calidad en disco, añade sufijo (2), (3)..."""
+def resolve_unique_stem(
+    target_dir: Path,
+    base_stem: str,
+    ext: str,
+    reserved_paths: Optional[Any] = None,
+) -> str:
+    """Si ya existe un archivo con el mismo nombre en disco o reservado en vuelo, añade sufijo (2), (3)..."""
+    reserved_norm = {os.path.normcase(str(p)) for p in reserved_paths} if reserved_paths else set()
+
+    def _is_taken(path: Path) -> bool:
+        return path.exists() or os.path.normcase(str(path)) in reserved_norm
+
     candidate = target_dir / f"{base_stem}.{ext}"
-    if not candidate.exists():
+    if not _is_taken(candidate):
         return base_stem
 
     counter = 2
@@ -326,13 +352,12 @@ def resolve_unique_stem(target_dir: Path, base_stem: str, ext: str) -> str:
         suffix = f" ({counter})"
         if len(base_stem) + len(suffix) > 230:
             truncated_base = base_stem[:230 - len(suffix)].rstrip(". ")
-            candidate = target_dir / f"{truncated_base}{suffix}.{ext}"
-            if not candidate.exists():
-                return f"{truncated_base}{suffix}"
+            stem_cand = f"{truncated_base}{suffix}"
         else:
-            candidate = target_dir / f"{base_stem}{suffix}.{ext}"
-            if not candidate.exists():
-                return f"{base_stem}{suffix}"
+            stem_cand = f"{base_stem}{suffix}"
+        candidate = target_dir / f"{stem_cand}.{ext}"
+        if not _is_taken(candidate):
+            return stem_cand
         counter += 1
 
 
@@ -424,6 +449,7 @@ class DownloadEngine:
         fetch_date_fn: Optional[Callable[[str], Optional[date]]] = None,
         max_concurrent: Optional[int] = None,
         on_subitem_update: Optional[Callable[[str, str, float, str, str], None]] = None,
+        sync_collections: Optional[bool] = None,
     ):
         self.url = url.strip()
         self.target_dir = Path(target_dir)
@@ -465,8 +491,15 @@ class DownloadEngine:
         self._build_ydl_opts_fn = build_ydl_opts_fn or self.build_ydl_opts
         self._record_history_fn = record_history_fn or self.record_history
         self._http_local = threading.local()
+        self._active_ydls_lock = threading.Lock()
+        self._active_ydls: set = set()
         self._metadata_cache: Dict[str, Dict[str, Any]] = {}
         self._uses_custom_extract_only = fetch_date_fn is None and extract_metadata_fn is not None
+        self._sync_collections = (
+            bool(sync_collections)
+            if sync_collections is not None
+            else (extract_metadata_fn is None and execute_download_fn is None)
+        )
         if fetch_date_fn is not None:
             self._fetch_date_fn = fetch_date_fn
         elif extract_metadata_fn is not None:
@@ -494,6 +527,28 @@ class DownloadEngine:
         except (ValueError, TypeError):
             val = 1
         return max(1, min(10, val))
+
+    def _sync_active_ratelimits(self) -> Optional[int]:
+        """Reparte el límite global de velocidad en vivo entre todas las descargas activas."""
+        total_rl = compute_ratelimit_bytes(self.speed_limit_value, self.speed_limit_unit)
+        with self._active_ydls_lock:
+            active_list = list(self._active_ydls)
+            active_count = max(1, len(active_list))
+            per_ydl_rl = max(1024, total_rl // active_count) if (total_rl and total_rl > 0) else None
+            for ydl in active_list:
+                params = getattr(ydl, "params", None)
+                if isinstance(params, dict):
+                    if per_ydl_rl is not None:
+                        params["ratelimit"] = per_ydl_rl
+                    else:
+                        params.pop("ratelimit", None)
+        return total_rl
+
+    def set_speed_limit(self, value: float, unit: str = "kbps") -> Optional[int]:
+        """Actualiza el límite global de velocidad en vivo para descargas activas y futuras."""
+        self.speed_limit_value = value
+        self.speed_limit_unit = unit or "kbps"
+        return self._sync_active_ratelimits()
 
     def _build_item_hooks(
         self,
@@ -688,6 +743,9 @@ class DownloadEngine:
             ("downfry_channel_url", channel_url),
             ("downfry_published_ts", str(int(pub_ts)) if pub_ts else ""),
             ("downfry_quality", q_tag),
+            ("downfry_category", str(info.get("_downfry_category") or "")),
+            ("downfry_playlists", str(info.get("_downfry_playlists") or "")),
+            ("downfry_podcasts", str(info.get("_downfry_podcasts") or "")),
         ]
 
         args: List[str] = []
@@ -736,7 +794,8 @@ class DownloadEngine:
         preferred_client: Optional[List[str]] = None,
     ):
         """Descarga probando la cadena de clientes; si falla solo por subtítulos (HTTP 429), reintenta sin subtítulos."""
-        last_err = None
+        last_err: Optional[Exception] = None
+        primary_non_drm_err: Optional[Exception] = None
 
         chain = list(CLIENT_FALLBACK_CHAIN)
         if preferred_client and preferred_client in chain:
@@ -760,14 +819,33 @@ class DownloadEngine:
                 try_opts["extractor_args"] = {"youtube": {"lang": ["es"]}}
 
             try:
+                cur_rl = compute_ratelimit_bytes(self.speed_limit_value, self.speed_limit_unit)
+                if cur_rl and cur_rl > 0:
+                    try_opts["ratelimit"] = cur_rl
+                else:
+                    try_opts.pop("ratelimit", None)
                 with yt_dlp.YoutubeDL(try_opts) as ydl:
-                    ret = ydl.download([target_url])
+                    with self._active_ydls_lock:
+                        self._active_ydls.add(ydl)
+                    self._sync_active_ratelimits()
+                    try:
+                        ret = ydl.download([target_url])
+                    finally:
+                        with self._active_ydls_lock:
+                            self._active_ydls.discard(ydl)
+                        self._sync_active_ratelimits()
                 if ret == 0:
                     return
-                last_err = Exception(f"No se pudo completar la descarga con el cliente {clients} (código {ret}).")
+                err_obj = Exception(f"No se pudo completar la descarga con el cliente {clients} (código {ret}).")
+                if primary_non_drm_err is None:
+                    primary_non_drm_err = err_obj
+                last_err = err_obj
             except Exception as e:
                 err_str = clean_ansi(str(e)).lower()
                 if self.is_cancelled() or "cancelada" in err_str:
+                    raise e
+
+                if is_members_only_error(e):
                     raise e
 
                 is_sub_err = (
@@ -788,20 +866,43 @@ class DownloadEngine:
                             if pp.get("key") != "FFmpegEmbedSubtitle"
                         ]
                     try:
+                        cur_rl2 = compute_ratelimit_bytes(self.speed_limit_value, self.speed_limit_unit)
+                        if cur_rl2 and cur_rl2 > 0:
+                            no_sub_opts["ratelimit"] = cur_rl2
+                        else:
+                            no_sub_opts.pop("ratelimit", None)
                         with yt_dlp.YoutubeDL(no_sub_opts) as ydl_nosub:
-                            ret2 = ydl_nosub.download([target_url])
+                            with self._active_ydls_lock:
+                                self._active_ydls.add(ydl_nosub)
+                            self._sync_active_ratelimits()
+                            try:
+                                ret2 = ydl_nosub.download([target_url])
+                            finally:
+                                with self._active_ydls_lock:
+                                    self._active_ydls.discard(ydl_nosub)
+                                self._sync_active_ratelimits()
                         if ret2 == 0:
                             return
                     except Exception as e2:
                         if self.is_cancelled() or "cancelada" in str(e2).lower():
                             raise e2
+                        if is_members_only_error(e2):
+                            raise e2
+                        if not is_drm_error(e2) and primary_non_drm_err is None:
+                            primary_non_drm_err = e2
                         last_err = e2
                         continue
 
+                if not is_drm_error(e) and primary_non_drm_err is None:
+                    primary_non_drm_err = e
                 last_err = e
                 continue
 
         if last_err:
+            # Evitar que un falso positivo "This video is DRM protected" del cliente fallback tv
+            # enmascare el error real (ej. HTTP 403 o formato) que devolvió el cliente principal.
+            if is_drm_error(last_err) and primary_non_drm_err is not None:
+                raise primary_non_drm_err
             raise last_err
 
     def run_download(self):
@@ -908,6 +1009,23 @@ class DownloadEngine:
             url=target_url,
             media_info=info,
         )
+        try:
+            ch_name = info.get("channel") or info.get("uploader") or info.get("creator") or ""
+            if ch_name and vid_id:
+                ch_root = self.target_dir / sanitize_filename(str(ch_name))
+                if ch_root.exists():
+                    cat = ChannelCatalog(ch_root)
+                    cat.upsert_video(
+                        video_id=vid_id,
+                        info=info,
+                        category="Directos" if (info.get("is_live") or info.get("was_live")) else None,
+                        local_path=final_path,
+                        mode=self.mode,
+                        quality=quality_tag,
+                    )
+                    cat.save()
+        except Exception:
+            pass
         self._on_item_completed(final_path)
         self._on_all_completed(str(target_dir))
         self._on_status(f"¡Guardado en: {final_path}!")
@@ -1181,6 +1299,32 @@ class DownloadEngine:
         channel_root = self.target_dir / clean_container_name
         channel_root.mkdir(parents=True, exist_ok=True)
 
+        channel_catalog = ChannelCatalog(channel_root)
+        if url_type == UrlType.CHANNEL:
+            channel_catalog.update_channel_info(name=container_title, url=base_channel_url)
+            if self._sync_collections:
+                sync_channel_collections(
+                    channel_catalog,
+                    base_channel_url,
+                    on_status=self._on_status,
+                    is_cancelled=self.is_cancelled,
+                )
+        elif url_type == UrlType.PLAYLIST:
+            pl_id = str(container_info.get("id") or "").strip()
+            if pl_id:
+                pl_vids = [
+                    str(it.get("id")).strip()
+                    for _, it in items_to_download
+                    if isinstance(it, dict) and it.get("id")
+                ]
+                channel_catalog.register_collection(
+                    collection_id=pl_id,
+                    title=container_title,
+                    kind="playlist",
+                    url=self.url,
+                    video_ids=pl_vids,
+                )
+
         existing_disk_files = scan_disk_media_files(channel_root)
 
         total_items = len(items_to_download)
@@ -1208,6 +1352,7 @@ class DownloadEngine:
             return
 
         concurrency = self._resolve_max_concurrent()
+        use_dynamic_pool = not (self.max_concurrent is not None and self.max_concurrent <= 1)
         if concurrency > 1:
             self._on_status(f"Descargando {total_items} elementos ({concurrency} en paralelo) en '{channel_root}'...")
         else:
@@ -1354,6 +1499,16 @@ class DownloadEngine:
                             url=entry_url,
                             media_info=entry,
                         )
+                    channel_catalog.upsert_video(
+                        video_id=entry_id,
+                        info=entry if isinstance(entry, dict) else {"title": entry_title},
+                        category=forced_cat,
+                        local_path=str(skip_file),
+                        mode=self.mode,
+                        quality=disk_quality,
+                    )
+                    if done_n % 25 == 0:
+                        channel_catalog.save()
                     return
 
             if concurrency == 1:
@@ -1433,9 +1588,10 @@ class DownloadEngine:
             skip_existing_file: Optional[Path] = None
 
             with state_lock:
+                reserved = batch_state["in_flight_targets"] | batch_state["claimed_disk_files"]
                 if candidate_file.exists() and candidate_file.stat().st_size > 0:
                     if str(candidate_file) in batch_state["claimed_disk_files"]:
-                        file_stem = resolve_unique_stem(target_folder, file_stem, ext)
+                        file_stem = resolve_unique_stem(target_folder, file_stem, ext, reserved_paths=reserved)
                         candidate_file = target_folder / f"{file_stem}.{ext}"
                     else:
                         batch_state["claimed_disk_files"].add(str(candidate_file))
@@ -1444,11 +1600,11 @@ class DownloadEngine:
                         done_n = idx if concurrency == 1 else batch_state["processed_count"]
                         skip_existing_file = candidate_file
                 if skip_existing_file is None:
-                    while (
+                    if (
                         str(candidate_file) in batch_state["in_flight_targets"]
                         or str(candidate_file) in batch_state["claimed_disk_files"]
                     ):
-                        file_stem = resolve_unique_stem(target_folder, file_stem, ext)
+                        file_stem = resolve_unique_stem(target_folder, file_stem, ext, reserved_paths=reserved)
                         candidate_file = target_folder / f"{file_stem}.{ext}"
                     claimed_target_str = str(candidate_file)
                     batch_state["in_flight_targets"].add(claimed_target_str)
@@ -1466,9 +1622,19 @@ class DownloadEngine:
                         url=entry_url,
                         media_info=video_info,
                     )
+                channel_catalog.upsert_video(
+                    video_id=target_vid_id,
+                    info=video_info,
+                    category=forced_cat,
+                    local_path=str(skip_existing_file),
+                    mode=self.mode,
+                    quality=quality_tag,
+                )
+                if done_n % 25 == 0:
+                    channel_catalog.save()
                 return
 
-            item_temp_id = self._worker_id if concurrency == 1 else f"{self._worker_id}_item_{idx}"
+            item_temp_id = self._worker_id if not use_dynamic_pool else f"{self._worker_id}_item_{idx}"
             item_temp_dir = ensure_hidden_temp_dir(self.target_dir, item_temp_id)
             outtmpl = {
                 "default": f"{file_stem}.%(ext)s",
@@ -1478,22 +1644,31 @@ class DownloadEngine:
 
             item_key = f"item_{idx}_{target_vid_id or id(entry)}"
             title_ref = [item_title]
-            use_item_hooks = concurrency > 1 or self._on_subitem_update is not None
+            use_item_hooks = use_dynamic_pool or self._on_subitem_update is not None
 
             item_state: Dict[str, Optional[str]] = {"last_file": None}
             p_hook, pp_hook = self._build_item_hooks(
                 item_state,
                 batch_state=batch_state,
                 state_lock=state_lock,
-                concurrency=concurrency,
+                concurrency=2 if use_dynamic_pool else 1,
                 item_key=item_key,
                 item_title_ref=title_ref,
             )
+            meta_info_for_ffmpeg = dict(video_info) if isinstance(video_info, dict) else {}
+            pl_names, pod_names = channel_catalog.get_video_collection_names(target_vid_id)
+            if forced_cat:
+                meta_info_for_ffmpeg["_downfry_category"] = forced_cat
+            if pl_names:
+                meta_info_for_ffmpeg["_downfry_playlists"] = " | ".join(pl_names)
+            if pod_names:
+                meta_info_for_ffmpeg["_downfry_podcasts"] = " | ".join(pod_names)
+
             ydl_opts = self._call_build_ydl_opts(
                 outtmpl,
                 temp_dir=item_temp_dir,
                 home_dir=target_folder,
-                media_info=video_info,
+                media_info=meta_info_for_ffmpeg,
                 media_url=entry_url,
                 progress_hook=p_hook if use_item_hooks else None,
                 postprocessor_hook=pp_hook if use_item_hooks else None,
@@ -1503,7 +1678,7 @@ class DownloadEngine:
             subitem_opened = False
             subitem_final_state = "finished"
             try:
-                if concurrency == 1:
+                if not use_dynamic_pool:
                     self._last_downloaded_file = None
                 else:
                     with state_lock:
@@ -1517,7 +1692,7 @@ class DownloadEngine:
                 preferred_client = video_info.get("_working_client") if isinstance(video_info, dict) else None
                 self._execute_download_fn(entry_url, ydl_opts, preferred_client=preferred_client)
                 final_f = None
-                last_item_file = item_state["last_file"] or (self._last_downloaded_file if concurrency == 1 else None)
+                last_item_file = item_state["last_file"] or (self._last_downloaded_file if not use_dynamic_pool else None)
                 if candidate_file.exists() and candidate_file.stat().st_size > 0:
                     final_f = str(candidate_file)
                 elif (
@@ -1559,8 +1734,18 @@ class DownloadEngine:
                         url=entry_url,
                         media_info=video_info,
                     )
+                channel_catalog.upsert_video(
+                    video_id=target_vid_id,
+                    info=video_info,
+                    category=forced_cat,
+                    local_path=final_f,
+                    mode=self.mode,
+                    quality=quality_tag,
+                )
+                if done_n % 25 == 0:
+                    channel_catalog.save()
                 self._on_item_completed(final_f)
-                if concurrency > 1:
+                if use_dynamic_pool:
                     self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title}")
             except Exception as item_err:
                 if self.is_cancelled():
@@ -1574,7 +1759,12 @@ class DownloadEngine:
                         done_n = idx if concurrency == 1 else batch_state["processed_count"]
                     self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title} · Omitido protegido")
                     self._on_status(f"[{done_n}/{total_items}] Omitido · Protegido / Solo miembros: {item_title}")
-                    logger.info("[Downfry] Omitido elemento %d (%s): protegido por DRM o solo miembros", idx, item_title)
+                    logger.info(
+                        "[Downfry] Omitido elemento %d (%s): protegido por DRM o solo miembros (%s)",
+                        idx,
+                        item_title,
+                        clean_ansi(str(item_err)),
+                    )
                     return
                 subitem_final_state = "error"
                 with state_lock:
@@ -1592,26 +1782,42 @@ class DownloadEngine:
                         batch_state["in_flight_targets"].discard(claimed_target_str)
                 purge_temp_dir(item_temp_dir)
 
-        if concurrency <= 1:
+        if not use_dynamic_pool:
             for idx, (forced_cat, entry) in enumerate(items_to_download, 1):
                 if self.is_cancelled():
                     break
                 _process_batch_entry(idx, forced_cat, entry)
         else:
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                futures = [
-                    pool.submit(_process_batch_entry, idx, forced_cat, entry)
-                    for idx, (forced_cat, entry) in enumerate(items_to_download, 1)
-                ]
-                for fut in as_completed(futures):
-                    if self.is_cancelled():
-                        for pending in futures:
-                            pending.cancel()
+            pool_capacity = max(10, concurrency)
+            pending_iter = iter(enumerate(items_to_download, 1))
+            has_more = True
+            active_futures = set()
+            with ThreadPoolExecutor(max_workers=pool_capacity) as pool:
+                while not self.is_cancelled() and (has_more or active_futures):
+                    live_limit = self._resolve_max_concurrent()
+                    while has_more and len(active_futures) < live_limit and not self.is_cancelled():
+                        try:
+                            idx, (forced_cat, entry) = next(pending_iter)
+                        except StopIteration:
+                            has_more = False
+                            break
+                        active_futures.add(pool.submit(_process_batch_entry, idx, forced_cat, entry))
+
+                    if not active_futures:
                         break
-                    try:
-                        fut.result()
-                    except Exception as exc:
-                        logger.warning("[Downfry] Error inesperado en tarea paralela: %s", clean_ansi(exc))
+
+                    done, active_futures = wait_futures(
+                        active_futures,
+                        timeout=0.25,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    for fut in done:
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            logger.warning("[Downfry] Error inesperado en tarea paralela: %s", clean_ansi(exc))
+
+        channel_catalog.save()
 
         downloaded_count = batch_state["downloaded_count"]
         skipped_count = batch_state["skipped_count"]
@@ -1718,9 +1924,9 @@ class DownloadEngine:
 
         if self.mode == "audio":
             if self.audio_format == "m4a":
-                ydl_opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+                ydl_opts["format"] = "bestaudio[ext=m4a]/bestaudio/worst[acodec!=none]/best"
             elif self.audio_format == "opus":
-                ydl_opts["format"] = "bestaudio[acodec^=opus]/bestaudio/best"
+                ydl_opts["format"] = "bestaudio[acodec^=opus]/bestaudio/worst[acodec!=none]/best"
             effective_quality = self.audio_bitrate if self.audio_format == "mp3" else "0"
             postprocessors.append({
                 "key": "FFmpegExtractAudio",

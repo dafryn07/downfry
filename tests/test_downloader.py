@@ -827,13 +827,13 @@ class TestDownloader(IsolatedConfigTestCase):
         eng_m4a = DownloadEngine(url="https://yt/1", target_dir=str(self._test_temp_dir), mode="audio", audio_format="m4a")
         self.assertEqual(eng_m4a.audio_bitrate, "128")
         opts_m4a = eng_m4a.build_ydl_opts("out.%(ext)s")
-        self.assertEqual(opts_m4a["format"], "bestaudio[ext=m4a]/bestaudio/best")
+        self.assertEqual(opts_m4a["format"], "bestaudio[ext=m4a]/bestaudio/worst[acodec!=none]/best")
         self.assertEqual(opts_m4a["postprocessors"][0]["preferredquality"], "0")
         self.assertEqual(detect_actual_quality_tag({"abr": 128}, "best", "audio", "0"), "128k")
 
         eng_opus = DownloadEngine(url="https://yt/2", target_dir=str(self._test_temp_dir), mode="audio", audio_format="opus")
         opts_opus = eng_opus.build_ydl_opts("out.%(ext)s")
-        self.assertEqual(opts_opus["format"], "bestaudio[acodec^=opus]/bestaudio/best")
+        self.assertEqual(opts_opus["format"], "bestaudio[acodec^=opus]/bestaudio/worst[acodec!=none]/best")
         self.assertEqual(opts_opus["postprocessors"][0]["preferredquality"], "0")
 
         eng_mp3 = DownloadEngine(url="https://yt/3", target_dir=str(self._test_temp_dir), mode="audio", audio_format="mp3")
@@ -899,3 +899,228 @@ class TestDownloader(IsolatedConfigTestCase):
                 "ERROR: [youtube] Ff18-x1YCqM: Este vídeo solo está disponible para los miembros del nivel Compa Sargento"
             )
         )
+
+    def test_tv_fallback_drm_error_does_not_mask_primary_error(self):
+        attempts = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def download(self, urls):
+                yt_args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
+                client = yt_args.get("player_client", ["default"])
+                attempts.append(client)
+                if client == ["default"]:
+                    raise RuntimeError("ERROR: unable to download video data: HTTP Error 403: Forbidden")
+                if "tv" in client:
+                    raise RuntimeError("ERROR: [youtube] KnFQCiu5frI: This video is DRM protected")
+                raise RuntimeError("ERROR: [youtube] KnFQCiu5frI: Requested format is not available")
+
+        eng = DownloadEngine(url="https://www.youtube.com/watch?v=KnFQCiu5frI", target_dir=str(self._test_temp_dir))
+        with patch("downfry.core.download_engine.yt_dlp.YoutubeDL", FakeYDL):
+            with self.assertRaises(RuntimeError) as ctx:
+                eng.execute_download_resilient("https://www.youtube.com/watch?v=KnFQCiu5frI", {})
+
+        self.assertIn("HTTP Error 403", str(ctx.exception))
+        self.assertFalse(is_protected_or_members_error(ctx.exception))
+        self.assertEqual(len(attempts), 4)
+
+    def test_members_only_error_short_circuits_fallback_chain(self):
+        attempts = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def download(self, urls):
+                yt_args = (self.opts.get("extractor_args") or {}).get("youtube") or {}
+                attempts.append(yt_args.get("player_client", ["default"]))
+                raise RuntimeError("ERROR: [youtube] jTEzpCW6tCE: Hazte miembro de este canal para acceder a contenido exclusivo")
+
+        eng = DownloadEngine(url="https://www.youtube.com/watch?v=jTEzpCW6tCE", target_dir=str(self._test_temp_dir))
+        with patch("downfry.core.download_engine.yt_dlp.YoutubeDL", FakeYDL):
+            with self.assertRaises(RuntimeError) as ctx:
+                eng.execute_download_resilient("https://www.youtube.com/watch?v=jTEzpCW6tCE", {})
+
+        self.assertTrue(is_protected_or_members_error(ctx.exception))
+        self.assertEqual(attempts, [["default"]])
+
+    def test_concurrent_same_title_downloads_do_not_deadlock(self):
+        import threading
+
+        barrier = threading.Barrier(2, timeout=5)
+        pl_info = {
+            "title": "Canal Duplicados",
+            "entries": [
+                {"id": "DUP_A", "title": "SESIÓN EXTRA DE PREGUNTAS"},
+                {"id": "DUP_B", "title": "SESIÓN EXTRA DE PREGUNTAS"},
+            ],
+        }
+        written_files = []
+
+        def fake_extract(video_url):
+            vid_id = video_url.split("v=")[-1]
+            return {
+                "id": vid_id,
+                "title": "SESIÓN EXTRA DE PREGUNTAS",
+                "channel": "EL TEMACH",
+                "upload_date": "20251201",
+                "formats": [{"height": 720, "width": 1280, "vcodec": "avc1"}],
+            }
+
+        def fake_execute(target_url, ydl_opts, preferred_client=None):
+            # Ambos hilos reservan su ruta antes de escribir el archivo en disco
+            barrier.wait()
+            home = Path(ydl_opts["paths"]["home"])
+            out_name = ydl_opts["outtmpl"]["default"].replace("%(ext)s", "m4a")
+            out_path = home / out_name
+            out_path.write_bytes(b"audio bytes")
+            written_files.append(out_path.name)
+
+        engine = DownloadEngine(
+            url="https://www.youtube.com/playlist?list=PLDUP",
+            target_dir=str(self._test_temp_dir),
+            mode="audio",
+            audio_format="m4a",
+            max_concurrent=4,
+            extract_metadata_fn=fake_extract,
+            execute_download_fn=fake_execute,
+            record_history_fn=lambda *a, **kw: None,
+        )
+
+        with patch("downfry.core.download_engine.extract_with_fallback", return_value=(pl_info, None)):
+            engine.download_batch(UrlType.PLAYLIST)
+
+        self.assertEqual(len(written_files), 2)
+        self.assertEqual(len(set(written_files)), 2)
+        self.assertTrue(any("(2)" in name for name in written_files))
+
+    def test_live_dynamic_concurrency_change_mid_batch(self):
+        import threading
+        import time
+        from downfry.config import config_manager
+
+        config_manager.set("max_concurrent_downloads", 1)
+        pl_info = {
+            "title": "Lote Dinamico",
+            "entries": [{"id": f"DYN_{i}", "title": f"Video {i}"} for i in range(5)],
+        }
+        lock = threading.Lock()
+        active_now = [0]
+        peak_active = [0]
+        started = [0]
+
+        def fake_extract(video_url):
+            vid_id = video_url.split("v=")[-1]
+            return {
+                "id": vid_id,
+                "title": vid_id,
+                "channel": "Demo",
+                "formats": [{"height": 720, "width": 1280, "vcodec": "avc1"}],
+            }
+
+        def fake_execute(target_url, ydl_opts, preferred_client=None):
+            with lock:
+                started[0] += 1
+                active_now[0] += 1
+                if active_now[0] > peak_active[0]:
+                    peak_active[0] = active_now[0]
+                # Al iniciar el primero, subimos el límite en vivo de 1 a 3
+                if started[0] == 1:
+                    config_manager.set("max_concurrent_downloads", 3)
+            time.sleep(0.35)
+            home = Path(ydl_opts["paths"]["home"])
+            out_name = ydl_opts["outtmpl"]["default"].replace("%(ext)s", "mp4")
+            (home / out_name).write_bytes(b"video bytes")
+            with lock:
+                active_now[0] -= 1
+
+        engine = DownloadEngine(
+            url="https://www.youtube.com/playlist?list=PLDYN",
+            target_dir=str(self._test_temp_dir),
+            max_concurrent=None,  # Usa el valor dinámico de config_manager
+            extract_metadata_fn=fake_extract,
+            execute_download_fn=fake_execute,
+            record_history_fn=lambda *a, **kw: None,
+        )
+
+        with patch("downfry.core.download_engine.extract_with_fallback", return_value=(pl_info, None)):
+            engine.download_batch(UrlType.PLAYLIST)
+
+        self.assertGreaterEqual(peak_active[0], 2)
+        self.assertLessEqual(peak_active[0], 3)
+
+    def test_live_speed_limit_updates_active_ydl_params(self):
+        observed_params = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.params = dict(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def download(self, urls):
+                observed_params.append(self.params.get("ratelimit"))
+                # Cambiar límite en vivo mientras yt-dlp está descargando (8000 kbps = 1_000_000 B/s)
+                eng.set_speed_limit(8000, "kbps")
+                observed_params.append(self.params.get("ratelimit"))
+                # Quitar límite en vivo (0 = sin límite)
+                eng.set_speed_limit(0, "kbps")
+                observed_params.append(self.params.get("ratelimit"))
+                return 0
+
+        eng = DownloadEngine(
+            url="https://www.youtube.com/watch?v=SPEED1",
+            target_dir=str(self._test_temp_dir),
+            speed_limit_value=16000,
+            speed_limit_unit="kbps",
+        )
+        with patch("downfry.core.download_engine.yt_dlp.YoutubeDL", FakeYDL):
+            eng.execute_download_resilient("https://www.youtube.com/watch?v=SPEED1", {})
+
+        self.assertEqual(observed_params, [2000000, 1000000, None])
+
+    def test_global_speed_limit_rebalances_across_concurrent_ydls(self):
+        class DummyYDL:
+            def __init__(self):
+                self.params = {}
+
+        eng = DownloadEngine(
+            url="https://www.youtube.com/watch?v=SPEED2",
+            target_dir=str(self._test_temp_dir),
+            speed_limit_value=15000,  # 15 Mbps = 1_875_000 B/s global
+            speed_limit_unit="kbps",
+        )
+        ydls = [DummyYDL() for _ in range(5)]
+        with eng._active_ydls_lock:
+            for y in ydls:
+                eng._active_ydls.add(y)
+        eng._sync_active_ratelimits()
+
+        # Con 5 descargas activas, cada una recibe 1_875_000 // 5 = 375_000 B/s (3 Mbps c/u = 15 Mbps total)
+        for y in ydls:
+            self.assertEqual(y.params.get("ratelimit"), 375000)
+
+        # Al terminar una descarga, las 4 restantes se rebalancean automáticamente a 468_750 B/s
+        with eng._active_ydls_lock:
+            eng._active_ydls.discard(ydls.pop())
+        eng._sync_active_ratelimits()
+        for y in ydls:
+            self.assertEqual(y.params.get("ratelimit"), 468750)

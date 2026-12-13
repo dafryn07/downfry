@@ -2,10 +2,10 @@ import os
 from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (
+    QFrame,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QScrollArea,
     QStackedWidget,
 )
 from qfluentwidgets import (
@@ -16,6 +16,7 @@ from qfluentwidgets import (
     CardWidget,
     ComboBox,
     PushButton,
+    ScrollArea,
     SegmentedWidget,
     LineEdit,
     MessageBox,
@@ -48,7 +49,9 @@ class HistoryItemCard(CardWidget):
 
         title = self.entry.get("title", "Archivo descargado")
         self.title_label = BodyLabel(title, self)
-        self.title_label.setStyleSheet("font-weight: bold;")
+        title_font = self.title_label.font()
+        title_font.setBold(True)
+        self.title_label.setFont(title_font)
         self.title_label.setWordWrap(True)
         info_layout.addWidget(self.title_label)
 
@@ -244,7 +247,9 @@ class ArchiveEntryCard(CardWidget):
         info = QVBoxLayout()
         info.setSpacing(2)
         lbl = BodyLabel(f"🎬 {display_title}", self)
-        lbl.setStyleSheet("font-weight: bold;")
+        lbl_font = lbl.font()
+        lbl_font.setBold(True)
+        lbl.setFont(lbl_font)
         lbl.setWordWrap(True)
         caption = CaptionLabel(f"Identificador: {vid_id}  •  Archivo: {self.archive_path.name}", self)
         caption.setStyleSheet("color: #888888;")
@@ -353,11 +358,13 @@ class HistoryView(QWidget):
         files_filter_box.addWidget(self.mode_filter_combo)
         fp_layout.addLayout(files_filter_box)
 
-        self.files_scroll = QScrollArea(self.files_page)
+        self.files_scroll = ScrollArea(self.files_page)
         self.files_scroll.setWidgetResizable(True)
-        self.files_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.files_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.files_scroll.enableTransparentBackground()
 
         self.files_container = QWidget()
+        self.files_container.setStyleSheet("background: transparent;")
         self.files_items_layout = QVBoxLayout(self.files_container)
         self.files_items_layout.setContentsMargins(0, 0, 0, 0)
         self.files_items_layout.setSpacing(10)
@@ -384,11 +391,13 @@ class HistoryView(QWidget):
         search_box.addWidget(self.reload_archive_btn)
         ap_layout.addLayout(search_box)
 
-        self.archive_scroll = QScrollArea(self.archive_page)
+        self.archive_scroll = ScrollArea(self.archive_page)
         self.archive_scroll.setWidgetResizable(True)
-        self.archive_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.archive_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.archive_scroll.enableTransparentBackground()
 
         self.archive_container = QWidget()
+        self.archive_container.setStyleSheet("background: transparent;")
         self.archive_items_layout = QVBoxLayout(self.archive_container)
         self.archive_items_layout.setContentsMargins(0, 0, 0, 0)
         self.archive_items_layout.setSpacing(8)

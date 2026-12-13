@@ -407,14 +407,21 @@ class TestUI(IsolatedConfigTestCase):
             self.assertFalse(hasattr(sv, "meta_switch"))
             self.assertFalse(hasattr(sv, "chk_chapters"))
 
-            # Orden en root_page: Descargas, Formato de nombres, Tema, Papelera, Motor yt-dlp
+            # Orden en root_page: Descargas, Formato de nombres, Tema, Papelera, Registros de actividad, Motor yt-dlp
             root_layout = sv.root_page.widget().layout()
             cards = [root_layout.itemAt(i).widget() for i in range(root_layout.count()) if root_layout.itemAt(i).widget()]
             self.assertEqual(cards[0], sv.downloads_nav_card)
             self.assertEqual(cards[1], sv.naming_nav_card)
             self.assertIs(sv.theme_combo.parent(), cards[2])
             self.assertIs(sv.retention_combo.parent(), cards[3])
-            self.assertIs(sv.update_btn.parent(), cards[4])
+            self.assertEqual(cards[4], sv.logs_nav_card)
+            self.assertIs(sv.update_btn.parent(), cards[5])
+
+            # Navegar al visor integrado de logs y volver a raíz
+            sv.navigate_to("logs")
+            self.assertEqual(sv.pages_stack.currentWidget(), sv.logs_page)
+            sv.navigate_to("root")
+            self.assertEqual(sv.pages_stack.currentWidget(), sv.root_page)
 
             # Sin paréntesis en combos de Tema, Papelera, Descargas simultáneas ni en Presets
             for combo in (sv.theme_combo, sv.retention_combo, sv.concurrent_combo, sv.template_editor.preset_combo):
@@ -545,6 +552,51 @@ class TestUI(IsolatedConfigTestCase):
             QApplication.processEvents()
             self.assertEqual(len(card._subitem_rows), 0)
             self.assertTrue(card.subitems_container.isHidden())
+            self.assertEqual(card.stats_label.text(), "✅ Descarga completada")
+        finally:
+            card.deleteLater()
+
+    def test_download_item_card_clean_batch_text_right_completed_and_dynamic_height(self):
+        """Sin texto gris repetido en lotes, completado a la derecha, wrap activo y altura proporcional a sub-items."""
+        from downfry.ui.components.download_item import DownloadItemCard
+
+        card = DownloadItemCard("EL TEMACH", show_cancel_btn=False)
+        try:
+            card.resize(620, 120)
+            card.update_batch_progress(2000, 4500, "[Shorts] Acoso a las mujeres")
+            self.assertEqual(card.status_label.text(), "")
+            self.assertTrue(card.status_label.isHidden())
+            self.assertEqual(card.stats_label.text(), "Descargando 2000 de 4500 (44%)")
+            self.assertTrue(card.stats_label.wordWrap())
+
+            # Un mensaje por elemento no debe sobreescribir el contador limpio en lotes
+            card.update_status("[2000/4500] Omitiendo (ya existe en disco): Acoso a las mujeres")
+            self.assertEqual(card.stats_label.text(), "Descargando 2000 de 4500 (44%)")
+
+            # Altura estrictamente creciente al pasar de 1 -> 2 -> 3 sub-tarjetas
+            card.update_subitem("k1", "V1", 10.0, "10%", "active")
+            QApplication.processEvents()
+            h1 = card.sizeHint().height()
+
+            card.update_subitem("k2", "V2", 20.0, "20%", "active")
+            QApplication.processEvents()
+            h2 = card.sizeHint().height()
+
+            card.update_subitem("k3", "V3", 30.0, "30%", "active")
+            QApplication.processEvents()
+            h3 = card.sizeHint().height()
+
+            self.assertLess(h1, h2)
+            self.assertLess(h2, h3)
+
+            # Al completar: "✅ Descarga completada" a la derecha y resumen largo a la izquierda con wordWrap
+            card.set_completed(str(self._test_temp_dir))
+            card.update_status("Finalizado: 4392/4532 listos (1 fallaron, 139 protegidos omitidos)")
+            QApplication.processEvents()
+            self.assertEqual(card.stats_label.text(), "✅ Descarga completada")
+            self.assertIn("4392/4532", card.status_label.text())
+            self.assertFalse(card.status_label.isHidden())
+            self.assertTrue(card.status_label.wordWrap())
         finally:
             card.deleteLater()
 

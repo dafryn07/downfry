@@ -2,6 +2,31 @@
 
 Todos los cambios notables de **Downfry** se documentan en este archivo.
 
+## [1.2] - 2026-12-13
+
+### Novedades y Mejoras
+- **Catálogo oculto por canal (`.downfry_catalog.json`) + metadatos de playlists y podcasts**:
+  - Indexa en paralelo `/podcasts` y `/playlists` del canal con numeración estable y guarda por cada `video_id` su categoría, pertenencia a playlists/podcasts, fechas, capítulos, descripción, tags, estadísticas y ruta local relativa (también para videos ya existentes en disco).
+  - Incrusta `downfry_category`, `downfry_playlists` y `downfry_podcasts` directamente en los metadatos FFmpeg de cada archivo descargado.
+- **Concurrencia y límite de velocidad en vivo**:
+  - Cambiar *Descargas simultáneas* (`1`–`10`) en Configuración se aplica en vivo sobre lotes y colas activas sin reiniciar.
+  - Cambiar el límite de velocidad (`kbps`) actualiza `ratelimit` al instante sobre descargas en curso y se reparte **de forma global** entre todos los hilos activos (rebalanceándose al terminar cada video).
+- **Visor de registros integrado en Configuración**:
+  - Nueva subpágina **Registros de actividad** encima de *Motor yt-dlp y Diagnóstico* con `PlainTextEdit` de Fluent Design, filtros (*Todos*, *Errores y avisos*, *Omitidos*), actualización, copiado rápido y acceso a la carpeta de logs.
+- **Identidad nativa en Windows 11**:
+  - `Downfry.exe` embebe `python3XX.dll` en proceso para aparecer como **Downfry** (con su ícono) en el Administrador de tareas en lugar de `Python`.
+  - Registro de `AppUserModelId\Downfry` para mostrar el nombre limpio **Downfry** en notificaciones nativas.
+
+### Correcciones y Estabilidad
+- **Sin falsos positivos de "Protegido / Solo miembros"**: los errores `DRM protected` del cliente fallback `tv` ya no enmascaran el error real del cliente principal ni omiten directos públicos; los videos genuinos de miembros cortan los fallbacks al primer intento y registran el motivo exacto en el log.
+- **Deadlock en descargas paralelas con mismo título**: `resolve_unique_stem()` ahora valida rutas reservadas en vuelo (`in_flight_targets`) además de disco, evitando bucles infinitos al 100% de CPU.
+- **Fallback de audio optimizado**: en modo solo audio cambia el último recurso a `worst[acodec!=none]/best`, evitando descargar videos HD de varios GB cuando un fallback no ofrece audio separado.
+- **Interfaz responsive y tema claro**:
+  - `DownloadItemCard`: eliminado el texto gris repetido en lotes, contador limpio en azul (`Descargando X de Y (Z%)`), `✅ Descarga completada` a la derecha, salto de línea automático en ventanas estrechas y altura exacta por número de sub-tarjetas.
+  - `VideoCard`: avatar circular `112×112` sin deformación para canales y altura vertical compactada.
+  - Tema claro y barras de desplazamiento modernas (`ScrollArea` + `PlainTextEdit` de Fluent) corregidos en Historial, Papelera, Cola y Configuración.
+- **Suite de pruebas ampliada a 102 tests unitarios** (nuevo módulo `tests/test_channel_catalog.py`).
+
 ## [1.1] - 2026-12-12
 
 ### Novedades y Mejoras

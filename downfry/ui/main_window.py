@@ -74,6 +74,8 @@ class MainWindow(FluentWindow):
         self.recycle_view.item_restored.connect(self.history_view.reload_history)
         self.recycle_view.item_restored.connect(self.settings_view.refresh_trash_stats)
         self.settings_view.trash_emptied.connect(self.recycle_view.reload_trash)
+        self.settings_view.concurrency_changed.connect(self.queue_view.on_concurrency_changed)
+        self.settings_view.speed_limit_changed.connect(self.queue_view.on_speed_limit_changed)
 
     def _init_navigation(self):
         # 1. Inicio
@@ -205,6 +207,10 @@ class MainWindow(FluentWindow):
     def _on_start_download(self, url: str, info: dict, options: dict):
         """Pasa la descarga a la cola, sincroniza el límite de velocidad y cambia a descargas."""
         self.settings_view.refresh_speed_limit()
+        self.queue_view.on_speed_limit_changed(
+            float(options.get("speed_limit_value", 0) or 0),
+            str(options.get("speed_limit_unit", "kbps") or "kbps"),
+        )
         self.queue_view.add_download(url, info, options)
         # Cambiar automáticamente a la vista de descargas para ver el progreso
         self.switchTo(self.queue_view)

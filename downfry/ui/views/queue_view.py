@@ -1,10 +1,10 @@
 from typing import Dict, Any, List, Optional, Tuple
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QFrame,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QScrollArea,
 )
 from qfluentwidgets import (
     TitleLabel,
@@ -12,6 +12,7 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     PushButton,
+    ScrollArea,
     InfoBar,
     InfoBarPosition,
     FluentIcon as FIF,
@@ -72,12 +73,14 @@ class QueueView(QWidget):
         empty_layout.addWidget(empty_sub, alignment=Qt.AlignmentFlag.AlignCenter)
         main_layout.addWidget(self.empty_card)
 
-        self.scroll = QScrollArea(self)
+        self.scroll = ScrollArea(self)
         self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.scroll.enableTransparentBackground()
 
         self.items_container = QWidget()
+        self.items_container.setStyleSheet("background: transparent;")
         self.items_layout = QVBoxLayout(self.items_container)
         self.items_layout.setContentsMargins(0, 0, 0, 0)
         self.items_layout.setSpacing(12)
@@ -195,6 +198,19 @@ class QueueView(QWidget):
         while len(self.active_workers) < limit and self.pending_jobs:
             worker, item_card, title, is_batch = self.pending_jobs.pop(0)
             self._start_worker(worker, item_card, title, is_batch)
+
+    def on_concurrency_changed(self, _new_limit: int = 1):
+        """Aplica en vivo aumentos del límite de descargas simultáneas a la cola pendiente."""
+        self._drain_queue()
+
+    def on_speed_limit_changed(self, value: float, unit: str = "kbps"):
+        """Aplica en vivo el nuevo límite de velocidad a todos los workers activos y pendientes."""
+        for worker in list(self.active_workers):
+            if hasattr(worker, "set_speed_limit"):
+                worker.set_speed_limit(value, unit)
+        for worker, _card, _title, _is_batch in list(self.pending_jobs):
+            if hasattr(worker, "set_speed_limit"):
+                worker.set_speed_limit(value, unit)
 
     def _on_cancel_item(self, worker: DownloadWorker, item_card: DownloadItemCard):
         for idx, (pw, _pc, _pt, _pb) in enumerate(self.pending_jobs):

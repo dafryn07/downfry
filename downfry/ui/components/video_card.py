@@ -1,10 +1,11 @@
 from typing import Dict, Any, Optional, List
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QPixmap, QImage
+from PyQt6.QtCore import Qt, QRect, QRectF, QThread, pyqtSignal
+from PyQt6.QtGui import QImage, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
 )
 from qfluentwidgets import (
     CardWidget,
@@ -59,23 +60,27 @@ class VideoCard(CardWidget):
         self.loader_thread: Optional[ImageLoaderThread] = None
         self._retired_loaders: List[ImageLoaderThread] = []
         self._current_thumb_url: str = ""
+        self._is_channel_avatar: bool = False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._init_ui()
 
     def _init_ui(self):
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(20)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(18)
 
-        # 1. Miniatura
+        # 1. Miniatura / Avatar
         self.thumb_label = QLabel(self)
         self.thumb_label.setFixedSize(200, 112)
-        self.thumb_label.setScaledContents(True)
+        self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb_label.setStyleSheet("border-radius: 8px; background-color: #2b2b2b;")
-        layout.addWidget(self.thumb_label)
+        layout.addWidget(self.thumb_label, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         # 2. Detalles de texto
         details_layout = QVBoxLayout()
+        details_layout.setContentsMargins(0, 0, 0, 0)
         details_layout.setSpacing(6)
+        details_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         # Badge de tipo (Video, Short, Playlist, Canal)
         self.badge_label = CaptionLabel("Contenido", self)
@@ -101,19 +106,13 @@ class VideoCard(CardWidget):
         meta_layout.addStretch()
 
         details_layout.addLayout(meta_layout)
-        details_layout.addStretch()
         layout.addLayout(details_layout, stretch=1)
 
         # 3. Botón de acción para configurar descarga
-        btn_layout = QVBoxLayout()
-        btn_layout.addStretch()
         self.download_btn = PrimaryPushButton(FIF.DOWNLOAD, "Descargar", self)
         self.download_btn.setFixedHeight(38)
         self.download_btn.clicked.connect(self.configure_requested.emit)
-        btn_layout.addWidget(self.download_btn)
-        btn_layout.addStretch()
-
-        layout.addLayout(btn_layout)
+        layout.addWidget(self.download_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
     def set_data(self, data: Dict[str, Any]):
         title = data.get("title", "Sin título")
@@ -130,6 +129,15 @@ class VideoCard(CardWidget):
 
         chapters_count = data.get("chapters_count", 0)
         chapters_badge = f"  •  📑 {chapters_count} capítulos" if chapters_count > 0 else ""
+
+        # Configurar tamaño de miniatura (avatar circular 1:1 para canales, 16:9 para videos/playlists)
+        self._is_channel_avatar = content_type == "channel"
+        if self._is_channel_avatar:
+            self.thumb_label.setFixedSize(112, 112)
+            self.thumb_label.setStyleSheet("border-radius: 56px; background-color: #2b2b2b;")
+        else:
+            self.thumb_label.setFixedSize(200, 112)
+            self.thumb_label.setStyleSheet("border-radius: 8px; background-color: #2b2b2b;")
 
         # Configurar badges y metadatos
         if content_type == "short":
@@ -193,12 +201,30 @@ class VideoCard(CardWidget):
             pass
 
     def _apply_pixmap(self, pixmap: QPixmap):
+        target = self.thumb_label.size()
+        w, h = target.width(), target.height()
         scaled = pixmap.scaled(
-            self.thumb_label.size(),
+            target,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self.thumb_label.setPixmap(scaled)
+        # Recorte centrado exacto sin estirar ni deformar la proporción original
+        x = max(0, (scaled.width() - w) // 2)
+        y = max(0, (scaled.height() - h) // 2)
+        cropped = scaled.copy(QRect(x, y, w, h))
+
+        rounded = QPixmap(w, h)
+        rounded.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(rounded)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        path = QPainterPath()
+        radius = min(w, h) / 2.0 if self._is_channel_avatar else 8.0
+        path.addRoundedRect(QRectF(0, 0, w, h), radius, radius)
+        painter.setClipPath(path)
+        painter.drawPixmap(0, 0, cropped)
+        painter.end()
+
+        self.thumb_label.setPixmap(rounded)
 
     def _on_image_loaded(self, url: str, image: QImage):
         if image.isNull():

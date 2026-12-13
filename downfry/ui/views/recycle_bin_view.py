@@ -2,10 +2,10 @@ import os
 from pathlib import Path
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (
+    QFrame,
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QScrollArea,
 )
 from qfluentwidgets import (
     TitleLabel,
@@ -14,6 +14,7 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     PushButton,
+    ScrollArea,
     LineEdit,
     MessageBox,
     FluentIcon as FIF,
@@ -45,7 +46,9 @@ class RecycleBinItemCard(CardWidget):
 
         title = self.item.get("title", "Archivo en papelera")
         self.title_label = BodyLabel(f"🗑️ {title}", self)
-        self.title_label.setStyleSheet("font-weight: bold;")
+        title_font = self.title_label.font()
+        title_font.setBold(True)
+        self.title_label.setFont(title_font)
         self.title_label.setWordWrap(True)
         info_layout.addWidget(self.title_label)
 
@@ -197,11 +200,13 @@ class RecycleBinView(QWidget):
         self.main_layout.addLayout(filter_layout)
 
         # 3. Lista de elementos
-        self.scroll = QScrollArea(self)
+        self.scroll = ScrollArea(self)
         self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.enableTransparentBackground()
 
         self.container = QWidget()
+        self.container.setStyleSheet("background: transparent;")
         self.items_layout = QVBoxLayout(self.container)
         self.items_layout.setContentsMargins(0, 0, 0, 0)
         self.items_layout.setSpacing(10)

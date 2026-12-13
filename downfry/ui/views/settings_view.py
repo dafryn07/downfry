@@ -3,10 +3,10 @@ from pathlib import Path
 from PyQt6.QtCore import QThread, Qt, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
-    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -23,7 +23,9 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     MessageBox,
+    PlainTextEdit,
     PushButton,
+    ScrollArea,
     SubtitleLabel,
     SwitchButton,
     Theme,
@@ -103,6 +105,8 @@ class SettingsView(QWidget):
     """Vista de configuración estilo Windows 11 con navegación por migas de pan (BreadcrumbBar)."""
 
     trash_emptied = pyqtSignal()
+    concurrency_changed = pyqtSignal(int)
+    speed_limit_changed = pyqtSignal(float, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -111,11 +115,11 @@ class SettingsView(QWidget):
         self._init_ui()
 
     @staticmethod
-    def _wrap_in_scroll(parent_widget: QWidget) -> tuple[QScrollArea, QWidget, QVBoxLayout]:
-        scroll = QScrollArea(parent_widget)
+    def _wrap_in_scroll(parent_widget: QWidget) -> tuple[ScrollArea, QWidget, QVBoxLayout]:
+        scroll = ScrollArea(parent_widget)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.enableTransparentBackground()
 
         container = QWidget(scroll)
         container.setStyleSheet("background: transparent;")
@@ -152,6 +156,7 @@ class SettingsView(QWidget):
         self._init_root_page()
         self._init_downloads_page()
         self._init_naming_page()
+        self._init_logs_page()
 
         self.pages_stack.setCurrentWidget(self.root_page)
 
@@ -265,7 +270,17 @@ class SettingsView(QWidget):
         rc_layout.addLayout(rc_bot)
         layout.addWidget(recycle_card)
 
-        # 5. Motor yt-dlp, Logs y Actualizador
+        # 5. Registros de actividad (subpágina visor de logs en vivo)
+        self.logs_nav_card = _SettingsNavCard(
+            FIF.DOCUMENT,
+            "Registros de actividad",
+            "Ver el historial de descargas, omitidos y errores directamente dentro de la aplicación",
+            container,
+        )
+        self.logs_nav_card.clicked.connect(lambda: self.navigate_to("logs"))
+        layout.addWidget(self.logs_nav_card)
+
+        # 6. Motor yt-dlp y Actualizador
         ytdlp_card = CardWidget(container)
         yd_layout = QHBoxLayout(ytdlp_card)
         yd_layout.setContentsMargins(16, 14, 16, 14)
@@ -447,6 +462,94 @@ class SettingsView(QWidget):
 
         self.pages_stack.addWidget(self.naming_page)
 
+    def _init_logs_page(self):
+        self.logs_page = QWidget(self.pages_stack)
+        self.logs_page.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(self.logs_page)
+        layout.setContentsMargins(30, 8, 30, 24)
+        layout.setSpacing(12)
+
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(10)
+
+        self.logs_filter_combo = ComboBox(self.logs_page)
+        self.logs_filter_combo.addItem("Todos los eventos", userData="all")
+        self.logs_filter_combo.addItem("Errores y avisos", userData="errors")
+        self.logs_filter_combo.addItem("Omitidos", userData="skipped")
+        self.logs_filter_combo.currentIndexChanged.connect(lambda _idx: self.reload_logs())
+        toolbar.addWidget(self.logs_filter_combo)
+
+        toolbar.addStretch()
+
+        self.logs_refresh_btn = PushButton(FIF.SYNC, "Actualizar", self.logs_page)
+        self.logs_refresh_btn.clicked.connect(self.reload_logs)
+        toolbar.addWidget(self.logs_refresh_btn)
+
+        self.logs_copy_btn = PushButton(FIF.COPY, "Copiar", self.logs_page)
+        self.logs_copy_btn.clicked.connect(self._on_copy_logs)
+        toolbar.addWidget(self.logs_copy_btn)
+
+        self.logs_folder_btn = PushButton(FIF.FOLDER, "Abrir carpeta", self.logs_page)
+        self.logs_folder_btn.clicked.connect(self._on_open_logs_folder)
+        toolbar.addWidget(self.logs_folder_btn)
+
+        layout.addLayout(toolbar)
+
+        self.logs_viewer = PlainTextEdit(self.logs_page)
+        self.logs_viewer.setReadOnly(True)
+        self.logs_viewer.setLineWrapMode(PlainTextEdit.LineWrapMode.NoWrap)
+        mono = QFont("Consolas", 9)
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        self.logs_viewer.setFont(mono)
+        layout.addWidget(self.logs_viewer, stretch=1)
+
+        self.logs_info_label = CaptionLabel("", self.logs_page)
+        self.logs_info_label.setStyleSheet("color: #888888;")
+        layout.addWidget(self.logs_info_label)
+
+        self.pages_stack.addWidget(self.logs_page)
+
+    def reload_logs(self):
+        """Carga las últimas líneas de downfry.log aplicando el filtro activo."""
+        log_file = get_logs_dir() / "downfry.log"
+        if not log_file.exists():
+            self.logs_viewer.setPlainText("Aún no se ha generado ningún archivo de registro.")
+            self.logs_info_label.setText(f"Archivo: {log_file}")
+            return
+        try:
+            all_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception as exc:
+            self.logs_viewer.setPlainText(f"No se pudo leer el archivo de log: {exc}")
+            self.logs_info_label.setText(f"Archivo: {log_file}")
+            return
+
+        mode = self.logs_filter_combo.currentData() or "all"
+        if mode == "errors":
+            filtered = [ln for ln in all_lines if "[WARNING]" in ln or "[ERROR]" in ln or "Error " in ln]
+        elif mode == "skipped":
+            filtered = [ln for ln in all_lines if "Omitido" in ln or "protegido" in ln or "miembros" in ln]
+        else:
+            filtered = all_lines
+
+        tail = filtered[-500:]
+        self.logs_viewer.setPlainText("\n".join(tail) if tail else "No hay entradas para el filtro seleccionado.")
+        sb = self.logs_viewer.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+        self.logs_info_label.setText(f"Mostrando {len(tail)} de {len(filtered)} líneas  •  {log_file}")
+
+    def _on_copy_logs(self):
+        text = self.logs_viewer.toPlainText()
+        if text:
+            QApplication.clipboard().setText(text)
+            InfoBar.success(
+                title="Copiado",
+                content="Registros copiados al portapapeles.",
+                position=InfoBarPosition.TOP,
+                duration=2000,
+                parent=self.window(),
+            )
+
     def navigate_to(self, route_key: str):
         if route_key == "root":
             self.breadcrumb.setCurrentItem("root")
@@ -459,11 +562,18 @@ class SettingsView(QWidget):
         labels = {
             "downloads": "Descargas",
             "naming": "Formato de nombres",
+            "logs": "Registros de actividad",
+        }
+        pages = {
+            "downloads": self.downloads_page,
+            "naming": self.naming_page,
+            "logs": self.logs_page,
         }
         if route_key in labels:
             self.breadcrumb.addItem(route_key, labels[route_key])
-            target = self.downloads_page if route_key == "downloads" else self.naming_page
-            self.pages_stack.setCurrentWidget(target)
+            if route_key == "logs":
+                self.reload_logs()
+            self.pages_stack.setCurrentWidget(pages[route_key])
 
     def _on_breadcrumb_changed(self, route_key: str):
         if route_key == "root":
@@ -472,6 +582,9 @@ class SettingsView(QWidget):
             self.pages_stack.setCurrentWidget(self.downloads_page)
         elif route_key == "naming":
             self.pages_stack.setCurrentWidget(self.naming_page)
+        elif route_key == "logs":
+            self.reload_logs()
+            self.pages_stack.setCurrentWidget(self.logs_page)
 
     def _on_filename_template_changed(self, template: str):
         config_manager.set("filename_template", template)
@@ -481,11 +594,12 @@ class SettingsView(QWidget):
         self._on_speed_limit_changed(self.speed_input.text())
 
     def _on_concurrent_changed(self, idx: int):
-        val = self.concurrent_combo.currentData() or 1
-        config_manager.set("max_concurrent_downloads", int(val))
+        val = int(self.concurrent_combo.currentData() or 1)
+        config_manager.set("max_concurrent_downloads", val)
+        self.concurrency_changed.emit(val)
         InfoBar.success(
             title="Ajuste guardado",
-            content=f"Límite de descargas simultáneas actualizado a {val}.",
+            content=f"Límite de descargas simultáneas actualizado a {val} (se aplica en vivo).",
             position=InfoBarPosition.TOP,
             duration=2500,
             parent=self.window(),
@@ -516,6 +630,7 @@ class SettingsView(QWidget):
         stored = int(round(val)) if abs(val - round(val)) < 1e-6 else val
         config_manager.set("speed_limit_value", stored)
         config_manager.set("speed_limit_unit", "kbps")
+        self.speed_limit_changed.emit(float(stored), "kbps")
 
     def _on_browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta de descargas", self.dir_input.text())

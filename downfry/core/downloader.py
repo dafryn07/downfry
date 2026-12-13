@@ -121,6 +121,7 @@ class DownloadWorker(QThread):
             ),
             build_ydl_opts_fn=self._build_ydl_opts,
             record_history_fn=self._record_history,
+            sync_collections=True,
         )
         self.date_from = self.engine.date_from
         self.date_to = self.engine.date_to
@@ -136,6 +137,10 @@ class DownloadWorker(QThread):
     def cancel(self):
         self._is_cancelled = True
         self.engine.cancel()
+
+    def set_speed_limit(self, value: float, unit: str = "kbps"):
+        """Actualiza el límite de velocidad en vivo para este worker."""
+        self.engine.set_speed_limit(value, unit)
         self.status_changed.emit("Cancelando descarga...")
 
     @staticmethod
