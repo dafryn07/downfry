@@ -189,9 +189,18 @@ class TestUI(IsolatedConfigTestCase):
             self.assertFalse(hasattr(dlg, "subtitles_check"))
             self.assertFalse(hasattr(dlg, "thumb_check"))
             self.assertEqual(dlg.speed_val_input.placeholderText(), "0")
+            self.assertFalse(hasattr(dlg, "speed_unit_combo"))
+            self.assertEqual(dlg.speed_unit_label.text(), "kbps")
+
+            self.assertEqual(dlg.audio_format_combo.currentData(), "m4a")
+            self.assertTrue(dlg.audio_bitrate_widget.isHidden())
+            idx_mp3 = dlg.audio_format_combo.findData("mp3")
+            dlg.audio_format_combo.setCurrentIndex(idx_mp3)
+            self.assertFalse(dlg.audio_bitrate_widget.isHidden())
 
             audio_texts = [dlg.audio_bitrate_combo.itemText(i) for i in range(dlg.audio_bitrate_combo.count())]
-            self.assertEqual(audio_texts, ["320 kbps", "256 kbps", "192 kbps", "128 kbps"])
+            self.assertEqual(audio_texts, ["192 kbps", "160 kbps", "128 kbps", "96 kbps", "64 kbps"])
+            self.assertEqual(dlg.audio_bitrate_combo.currentData(), "128")
 
             res_texts = [dlg.res_combo.itemText(i) for i in range(dlg.res_combo.count())]
             self.assertIn("1080p · Full HD", res_texts)
@@ -429,16 +438,17 @@ class TestUI(IsolatedConfigTestCase):
             self.assertNotIn("predeterminada", sv.dir_title_label.text().lower())
             self.assertTrue(hasattr(sv, "pub_date_switch"))
 
-            # Descargas simultáneas solo muestra números, placeholder de velocidad es "0" y sincroniza
+            # Descargas simultáneas muestra 1..10, unidad fija kbps y sincroniza velocidad
             conc_texts = [sv.concurrent_combo.itemText(i) for i in range(sv.concurrent_combo.count())]
-            self.assertEqual(conc_texts, ["1", "2", "3", "4", "5"])
+            self.assertEqual(conc_texts, [str(n) for n in range(1, 11)])
             self.assertEqual(sv.speed_input.placeholderText(), "0")
+            self.assertFalse(hasattr(sv, "speed_unit_combo"))
+            self.assertEqual(sv.speed_unit_label.text(), "kbps")
 
-            config_manager.set("speed_limit_value", 5.5)
-            config_manager.set("speed_limit_unit", "MiB/s")
+            config_manager.set("speed_limit_value", 24000)
+            config_manager.set("speed_limit_unit", "kbps")
             sv.refresh_speed_limit()
-            self.assertEqual(sv.speed_input.text(), "5.5")
-            self.assertEqual(sv.speed_unit_combo.currentData(), "MiB/s")
+            self.assertEqual(sv.speed_input.text(), "24000")
 
             # Regresar por breadcrumb a Configuración raíz
             sv.breadcrumb.setCurrentItem("root")
@@ -450,3 +460,189 @@ class TestUI(IsolatedConfigTestCase):
             self.assertEqual(sv.breadcrumb.currentItem().routeKey, "naming")
         finally:
             sv.deleteLater()
+
+    def test_queue_view_batch_cancel_button_clean_and_forwards_dates(self):
+        """batch_cancel_btn no debe tener emoji superpuesto al icono y add_download debe reenviar date_from/date_to."""
+        from datetime import date
+
+        qv = QueueView()
+        try:
+            self.assertFalse(hasattr(qv, "batch_card"))
+            self.assertFalse(hasattr(qv, "clear_finished_btn"))
+            self.assertFalse(qv.batch_cancel_btn.isEnabled())
+            self.assertNotIn("🛑", qv.batch_cancel_btn.text())
+            self.assertEqual(qv.batch_cancel_btn.text(), "Cancelar descarga")
+            self.assertFalse(qv.batch_cancel_btn.icon().isNull())
+            self.assertIn("padding: 6px 14px 6px 34px", qv.batch_cancel_btn.styleSheet())
+
+            with patch.object(DownloadWorker, "start"):
+                qv.add_download(
+                    "https://www.youtube.com/playlist?list=PLDATE",
+                    {"title": "Playlist Fechas", "type": "playlist", "is_playlist": True},
+                    {
+                        "target_dir": str(self._test_temp_dir),
+                        "date_from": "2026-01-01",
+                        "date_to": "2026-01-31",
+                    },
+                )
+                self.assertTrue(qv.batch_cancel_btn.isEnabled())
+                batch_card = qv.item_cards[0]
+                self.assertTrue(batch_card.cancel_btn.isHidden())
+
+                worker = qv.active_workers[0]
+                self.assertEqual(worker.date_from, date(2026, 1, 1))
+                self.assertEqual(worker.date_to, date(2026, 1, 31))
+                self.assertEqual(worker.engine.date_from, date(2026, 1, 1))
+                self.assertEqual(worker.engine.date_to, date(2026, 1, 31))
+
+                # En lotes, progress_changed no debe mover la barra padre; subitem_updated sí crea sub-tarjeta
+                worker.progress_changed.emit(75.0, "3.0 MB/s", "00:10", "50 MB / 70 MB")
+                worker.subitem_updated.emit("k1", "Ep 1", 40.0, "40.0%  •  1.5 MB/s  •  ETA: 00:20  •  20 MB / 50 MB", "active")
+                QApplication.processEvents()
+                self.assertEqual(batch_card.progress_bar.value(), 0)
+                self.assertEqual(len(batch_card._subitem_rows), 1)
+
+                qv.add_download(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    {"title": "Video Único", "type": "video", "is_playlist": False},
+                    {"target_dir": str(self._test_temp_dir)},
+                )
+                single_card = qv.item_cards[0]
+                self.assertFalse(single_card.cancel_btn.isHidden())
+        finally:
+            qv.deleteLater()
+
+    def test_download_item_card_threaded_subitems_and_ffmpeg_status(self):
+        """Sub-tarjetas en hilo deben mostrar progreso independiente, conectores tipo árbol y limpiar al finalizar."""
+        from downfry.ui.components.download_item import DownloadItemCard
+
+        card = DownloadItemCard("EL TEMACH", show_cancel_btn=False)
+        try:
+            card.update_subitem("k1", "Video 1", 35.0, "35.0%  •  1.2 MB/s  •  ETA: 00:40  •  25.0 MB / 71.0 MB", "active")
+            card.update_subitem("k2", "Video 2", 80.0, "80.0%  •  2.4 MB/s  •  ETA: 00:08  •  64.0 MB / 80.0 MB", "active")
+            QApplication.processEvents()
+
+            self.assertFalse(card.subitems_container.isHidden())
+            self.assertEqual(len(card._subitem_rows), 2)
+            self.assertEqual(card.progress_bar.value(), 0)
+
+            _r1, branch1, sub1 = card._subitem_rows["k1"]
+            _r2, branch2, sub2 = card._subitem_rows["k2"]
+            self.assertFalse(branch1.is_last)
+            self.assertTrue(branch2.is_last)
+            self.assertEqual(sub1.progress_bar.value(), 35)
+            self.assertEqual(sub2.progress_bar.value(), 80)
+
+            card.update_subitem("k1", "Video 1", 100.0, "Uniendo video y audio en máxima calidad con FFmpeg...", "active")
+            self.assertIn("FFmpeg", sub1.detail_label.text())
+
+            card.update_subitem("k1", "Video 1", 100.0, "", "finished")
+            QApplication.processEvents()
+            self.assertEqual(len(card._subitem_rows), 1)
+            self.assertTrue(card._subitem_rows["k2"][1].is_last)
+
+            card.set_completed(str(self._test_temp_dir))
+            QApplication.processEvents()
+            self.assertEqual(len(card._subitem_rows), 0)
+            self.assertTrue(card.subitems_container.isHidden())
+        finally:
+            card.deleteLater()
+
+    def test_options_dialog_date_filter_visibility_presets_and_validation(self):
+        """Verifica visibilidad por tipo/alcance, 5 presets, CalendarPickers, validación Desde > Hasta y get_options."""
+        from PyQt6.QtCore import QDate
+
+        parent_w = QWidget()
+
+        # 1. Video individual: oculto y get_options retorna date_from/date_to None
+        dlg_single = DownloadOptionsDialog({"type": "video", "title": "Single"}, parent=parent_w)
+        try:
+            self.assertTrue(dlg_single.date_filter_card.isHidden())
+            opts_single = dlg_single.get_options()
+            self.assertIsNone(opts_single["date_from"])
+            self.assertIsNone(opts_single["date_to"])
+            self.assertEqual(opts_single["date_range_preset"], "all")
+        finally:
+            dlg_single.deleteLater()
+
+        # 2. Video dentro de playlist: alterna visibilidad con playlist_scope_combo
+        dlg_has_pl = DownloadOptionsDialog(
+            {"type": "video", "title": "In PL", "has_playlist": True},
+            parent=parent_w,
+        )
+        try:
+            self.assertTrue(dlg_has_pl.date_filter_card.isHidden())
+            idx_pl = dlg_has_pl.playlist_scope_combo.findData("playlist")
+            dlg_has_pl.playlist_scope_combo.setCurrentIndex(idx_pl)
+            self.assertFalse(dlg_has_pl.date_filter_card.isHidden())
+            idx_single = dlg_has_pl.playlist_scope_combo.findData("single")
+            dlg_has_pl.playlist_scope_combo.setCurrentIndex(idx_single)
+            self.assertTrue(dlg_has_pl.date_filter_card.isHidden())
+        finally:
+            dlg_has_pl.deleteLater()
+
+        # 3. Playlist / Canal: visible, 5 presets exactos, custom CalendarPickers y validación
+        dlg_pl = DownloadOptionsDialog(
+            {"type": "playlist", "is_playlist": True, "title": "PL"},
+            parent=parent_w,
+        )
+        try:
+            self.assertFalse(dlg_pl.date_filter_card.isHidden())
+            items = [
+                (dlg_pl.date_range_combo.itemText(i), dlg_pl.date_range_combo.itemData(i))
+                for i in range(dlg_pl.date_range_combo.count())
+            ]
+            self.assertEqual(
+                items,
+                [
+                    ("Todo", "all"),
+                    ("Última semana", "7d"),
+                    ("Último mes", "30d"),
+                    ("Último año", "365d"),
+                    ("Personalizado", "custom"),
+                ],
+            )
+            self.assertTrue(dlg_pl.custom_date_widget.isHidden())
+
+            today = QDate.currentDate()
+            dlg_pl.date_range_combo.setCurrentIndex(dlg_pl.date_range_combo.findData("30d"))
+            self.assertTrue(dlg_pl.custom_date_widget.isHidden())
+            opts_30d = dlg_pl.get_options()
+            self.assertEqual(opts_30d["date_range_preset"], "30d")
+            self.assertEqual(opts_30d["date_from"], today.addDays(-30).toString("yyyy-MM-dd"))
+            self.assertEqual(opts_30d["date_to"], today.toString("yyyy-MM-dd"))
+
+            dlg_pl.date_range_combo.setCurrentIndex(dlg_pl.date_range_combo.findData("custom"))
+            self.assertFalse(dlg_pl.custom_date_widget.isHidden())
+            self.assertEqual(dlg_pl.date_from_picker.getDate(), today.addDays(-30))
+            self.assertEqual(dlg_pl.date_to_picker.getDate(), today)
+
+            # Desde > Hasta: muestra advertencia y deshabilita yesButton
+            dlg_pl.date_from_picker.setDate(QDate(2026, 4, 10))
+            dlg_pl.date_to_picker.setDate(QDate(2026, 4, 1))
+            self.assertFalse(dlg_pl.date_warn_label.isHidden())
+            self.assertFalse(dlg_pl.yesButton.isEnabled())
+
+            # Rango válido: oculta advertencia, habilita yesButton y retorna fechas exactas
+            dlg_pl.date_from_picker.setDate(QDate(2026, 3, 1))
+            dlg_pl.date_to_picker.setDate(QDate(2026, 3, 31))
+            self.assertTrue(dlg_pl.date_warn_label.isHidden())
+            self.assertTrue(dlg_pl.yesButton.isEnabled())
+            opts_custom = dlg_pl.get_options()
+            self.assertEqual(opts_custom["date_range_preset"], "custom")
+            self.assertEqual(opts_custom["date_from"], "2026-03-01")
+            self.assertEqual(opts_custom["date_to"], "2026-03-31")
+        finally:
+            dlg_pl.deleteLater()
+
+        # 4. Canal: visible y respeta validación combinada (pestañas + fechas)
+        dlg_ch = DownloadOptionsDialog({"type": "channel", "title": "Canal"}, parent=parent_w)
+        try:
+            self.assertFalse(dlg_ch.date_filter_card.isHidden())
+            dlg_ch.date_range_combo.setCurrentIndex(dlg_ch.date_range_combo.findData("custom"))
+            dlg_ch.date_from_picker.setDate(QDate(2026, 5, 10))
+            dlg_ch.date_to_picker.setDate(QDate(2026, 5, 1))
+            self.assertFalse(dlg_ch.yesButton.isEnabled())
+        finally:
+            dlg_ch.deleteLater()
+            parent_w.deleteLater()

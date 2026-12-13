@@ -1,11 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import re
 import shutil
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+import requests
 import yt_dlp
 
 from downfry.config import config_manager, history_manager, record_archive_title
@@ -60,8 +63,152 @@ def locate_ffmpeg() -> Optional[str]:
     return None
 
 
+_HTML_DATE_PATTERNS = (
+    re.compile(r'"(?:uploadDate|publishDate)"\s*:\s*"(\d{4}-\d{2}-\d{2})'),
+    re.compile(r'itemprop="datePublished"\s+content="(\d{4}-\d{2}-\d{2})'),
+)
+
+
+def fetch_video_publish_date(url: str, session: Optional[requests.Session] = None) -> Optional[date]:
+    """Obtiene rápidamente la fecha de publicación desde el HTML de YouTube sin resolver formatos."""
+    if not url:
+        return None
+    try:
+        client = session or requests
+        resp = client.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
+            timeout=8,
+        )
+        if getattr(resp, "status_code", 0) != 200 or not getattr(resp, "text", ""):
+            return None
+        html = resp.text
+        for pattern in _HTML_DATE_PATTERNS:
+            match = pattern.search(html)
+            if match:
+                return date.fromisoformat(match.group(1))
+    except Exception:
+        pass
+    return None
+
+
+_PROTECTED_AVAILABILITY = {"subscriber_only", "premium_only", "needs_auth"}
+_PROTECTED_ERROR_MARKERS = (
+    "drm protected",
+    "this video is drm",
+    "members-only",
+    "members only",
+    "join this channel",
+    "subscriber_only",
+    "channel's members",
+    "available to this channel",
+    "hazte miembro",
+    "solo está disponible para los miembros",
+    "solo esta disponible para los miembros",
+    "contenido exclusivo para miembros",
+    "únete a este canal",
+    "unete a este canal",
+)
+
+
+def is_protected_entry(info: Optional[Dict[str, Any]]) -> bool:
+    """Detecta metadatos de videos exclusivos para miembros o protegidos."""
+    if not info or not isinstance(info, dict):
+        return False
+    avail = str(info.get("availability") or "").strip().lower()
+    return avail in _PROTECTED_AVAILABILITY
+
+
+def is_protected_or_members_error(err: Any) -> bool:
+    """Detecta errores de yt-dlp por DRM o contenido exclusivo para miembros."""
+    msg = clean_ansi(err).lower()
+    return any(marker in msg for marker in _PROTECTED_ERROR_MARKERS)
+
+
+def _parse_filter_date(value: Optional[Union[str, date]]) -> Optional[date]:
+    """Convierte un string ISO YYYY-MM-DD (o date) en datetime.date, o None si es vacío/inválido."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        try:
+            return datetime.strptime(text[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+
+def extract_entry_date(info: Optional[Dict[str, Any]]) -> Optional[date]:
+    """Extrae la fecha de publicación (datetime.date) desde metadatos yt-dlp sin caer en la fecha actual."""
+    if not info or not isinstance(info, dict):
+        return None
+
+    for key in ("upload_date", "release_date"):
+        raw = info.get(key)
+        if raw:
+            text = str(raw).strip()
+            cleaned = text.replace("-", "")
+            if len(cleaned) == 8 and cleaned.isdigit():
+                try:
+                    iso, _, _ = parse_iso_date(text)
+                    return date.fromisoformat(iso)
+                except ValueError:
+                    pass
+            elif len(text) >= 10 and text[4] == "-" and text[7] == "-":
+                try:
+                    return date.fromisoformat(text[:10])
+                except ValueError:
+                    pass
+
+    for key in ("release_timestamp", "timestamp"):
+        ts = info.get(key)
+        if ts is not None and not isinstance(ts, bool):
+            try:
+                ts_val = float(ts)
+                if ts_val > 0:
+                    return datetime.fromtimestamp(ts_val, timezone.utc).date()
+            except (TypeError, ValueError, OSError, OverflowError):
+                pass
+
+    return None
+
+
+def evaluate_date_filter(
+    pub_date: Optional[date],
+    date_from: Optional[date],
+    date_to: Optional[date],
+) -> str:
+    """Evalúa si pub_date está dentro de [date_from, date_to]: 'in_range', 'before', 'after' o 'missing'."""
+    if pub_date is None:
+        return "missing"
+    if date_from is not None and pub_date < date_from:
+        return "before"
+    if date_to is not None and pub_date > date_to:
+        return "after"
+    return "in_range"
+
+
 def detect_actual_quality_tag(info: Dict[str, Any], requested_quality: str, mode: str, audio_bitrate: str) -> str:
     if mode == "audio":
+        if str(audio_bitrate or "").strip().lower() in ("0", "", "native", "original"):
+            abr = info.get("abr")
+            if not abr:
+                abrs = [
+                    float(f.get("abr") or 0)
+                    for f in (info.get("formats") or [])
+                    if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none") and f.get("abr")
+                ]
+                abr = max(abrs) if abrs else None
+            if abr and float(abr) > 0:
+                return f"{int(round(float(abr)))}k"
+            return "Audio"
         return f"{audio_bitrate}k"
     formats = info.get("formats") or []
     resolutions = sorted(
@@ -106,48 +253,53 @@ def build_format_spec(quality: str = "best", mode: str = "video") -> str:
     return "bestvideo*+bestaudio/best"
 
 
+_TEMP_DIR_LOCK = threading.Lock()
+
+
 def ensure_hidden_temp_dir(base_dir: Path, worker_id: Optional[str] = None) -> Path:
-    temp_root = base_dir / ".temp"
-    temp_root.mkdir(parents=True, exist_ok=True)
-    if os.name == "nt":
-        try:
-            import ctypes
-            FILE_ATTRIBUTE_HIDDEN = 0x02
-            ctypes.windll.kernel32.SetFileAttributesW(str(temp_root), FILE_ATTRIBUTE_HIDDEN)
-        except Exception:
-            pass
-    if worker_id:
-        worker_dir = temp_root / f"job_{worker_id}"
-        worker_dir.mkdir(parents=True, exist_ok=True)
-        return worker_dir
-    return temp_root
+    with _TEMP_DIR_LOCK:
+        temp_root = base_dir / ".temp"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            try:
+                import ctypes
+                FILE_ATTRIBUTE_HIDDEN = 0x02
+                ctypes.windll.kernel32.SetFileAttributesW(str(temp_root), FILE_ATTRIBUTE_HIDDEN)
+            except Exception:
+                pass
+        if worker_id:
+            worker_dir = temp_root / f"job_{worker_id}"
+            worker_dir.mkdir(parents=True, exist_ok=True)
+            return worker_dir
+        return temp_root
 
 
 def purge_temp_dir(temp_dir: Path):
-    try:
-        if temp_dir.exists():
-            for item in temp_dir.iterdir():
-                try:
-                    if item.is_file() or item.is_symlink():
-                        item.unlink(missing_ok=True)
-                    elif item.is_dir():
-                        shutil.rmtree(item, ignore_errors=True)
-                except Exception:
-                    pass
-            if temp_dir.name != ".temp":
-                try:
-                    temp_dir.rmdir()
-                except Exception:
-                    pass
-                parent = temp_dir.parent
-                if parent.name == ".temp":
+    with _TEMP_DIR_LOCK:
+        try:
+            if temp_dir.exists():
+                for item in temp_dir.iterdir():
                     try:
-                        if not any(parent.iterdir()):
-                            parent.rmdir()
+                        if item.is_file() or item.is_symlink():
+                            item.unlink(missing_ok=True)
+                        elif item.is_dir():
+                            shutil.rmtree(item, ignore_errors=True)
                     except Exception:
                         pass
-    except Exception:
-        pass
+                if temp_dir.name != ".temp":
+                    try:
+                        temp_dir.rmdir()
+                    except Exception:
+                        pass
+                    parent = temp_dir.parent
+                    if parent.name == ".temp":
+                        try:
+                            if not any(parent.iterdir()):
+                                parent.rmdir()
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
 
 def clone_ydl_opts(opts: Dict[str, Any]) -> Dict[str, Any]:
@@ -242,8 +394,8 @@ class DownloadEngine:
         target_dir: str,
         mode: str = "video",
         quality: str = "best",
-        audio_format: str = "mp3",
-        audio_bitrate: str = "320",
+        audio_format: str = "m4a",
+        audio_bitrate: str = "128",
         embed_subtitles: bool = True,
         embed_thumbnail: bool = True,
         include_videos: bool = True,
@@ -255,6 +407,8 @@ class DownloadEngine:
         preserve_publish_date: Optional[bool] = None,
         speed_limit_value: Optional[float] = None,
         speed_limit_unit: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         worker_id: Optional[str] = None,
         on_progress: Optional[Callable[[float, str, str, str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
@@ -267,6 +421,9 @@ class DownloadEngine:
         execute_download_fn: Optional[Callable[..., None]] = None,
         build_ydl_opts_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         record_history_fn: Optional[Callable[..., None]] = None,
+        fetch_date_fn: Optional[Callable[[str], Optional[date]]] = None,
+        max_concurrent: Optional[int] = None,
+        on_subitem_update: Optional[Callable[[str, str, float, str, str], None]] = None,
     ):
         self.url = url.strip()
         self.target_dir = Path(target_dir)
@@ -285,7 +442,10 @@ class DownloadEngine:
         self.embed_chapters = config_manager.get("embed_chapters", True) if embed_chapters is None else bool(embed_chapters)
         self.preserve_publish_date = config_manager.get("preserve_publish_date", True) if preserve_publish_date is None else bool(preserve_publish_date)
         self.speed_limit_value = config_manager.get("speed_limit_value", 0) if speed_limit_value is None else speed_limit_value
-        self.speed_limit_unit = config_manager.get("speed_limit_unit", "MB/s") if speed_limit_unit is None else speed_limit_unit
+        self.speed_limit_unit = config_manager.get("speed_limit_unit", "kbps") if speed_limit_unit is None else speed_limit_unit
+        self.date_from: Optional[date] = _parse_filter_date(date_from)
+        self.date_to: Optional[date] = _parse_filter_date(date_to)
+        self.max_concurrent: Optional[int] = max_concurrent
 
         self._worker_id = worker_id or f"{os.getpid()}_{id(self)}"
         self._last_downloaded_file: Optional[str] = None
@@ -295,6 +455,7 @@ class DownloadEngine:
         self._on_status = on_status or (lambda *_: None)
         self._on_task_started = on_task_started or (lambda *_: None)
         self._on_batch_progress = on_batch_progress or (lambda *_: None)
+        self._on_subitem_update = on_subitem_update
         self._on_item_completed = on_item_completed or (lambda *_: None)
         self._on_all_completed = on_all_completed or (lambda *_: None)
         self._is_cancelled_cb = is_cancelled
@@ -303,6 +464,135 @@ class DownloadEngine:
         self._execute_download_fn = execute_download_fn or self.execute_download_resilient
         self._build_ydl_opts_fn = build_ydl_opts_fn or self.build_ydl_opts
         self._record_history_fn = record_history_fn or self.record_history
+        self._http_local = threading.local()
+        self._metadata_cache: Dict[str, Dict[str, Any]] = {}
+        self._uses_custom_extract_only = fetch_date_fn is None and extract_metadata_fn is not None
+        if fetch_date_fn is not None:
+            self._fetch_date_fn = fetch_date_fn
+        elif extract_metadata_fn is not None:
+            self._fetch_date_fn = self._fetch_date_via_extract
+        else:
+            self._fetch_date_fn = self._default_fetch_date
+
+    @staticmethod
+    def _entry_target_url(entry: Dict[str, Any]) -> str:
+        entry_id = entry.get("id")
+        if entry_id:
+            return f"https://www.youtube.com/watch?v={entry_id}"
+        return entry.get("webpage_url") or entry.get("url") or ""
+
+    def _fetch_date_via_extract(self, video_url: str) -> Optional[date]:
+        info = self._extract_metadata_fn(video_url) or {}
+        if isinstance(info, dict) and info:
+            self._metadata_cache[video_url] = info
+        return extract_entry_date(info)
+
+    def _resolve_max_concurrent(self) -> int:
+        raw = self.max_concurrent if self.max_concurrent is not None else config_manager.get("max_concurrent_downloads", 1)
+        try:
+            val = int(raw or 1)
+        except (ValueError, TypeError):
+            val = 1
+        return max(1, min(10, val))
+
+    def _build_item_hooks(
+        self,
+        item_state: Dict[str, Optional[str]],
+        batch_state: Optional[Dict[str, Any]] = None,
+        state_lock: Optional[threading.Lock] = None,
+        concurrency: int = 1,
+        item_key: Optional[str] = None,
+        item_title_ref: Optional[List[str]] = None,
+    ) -> Tuple[Callable[[Dict[str, Any]], None], Callable[[Dict[str, Any]], None]]:
+        def _progress(d: Dict[str, Any]):
+            if self.is_cancelled():
+                raise Exception("Descarga cancelada por el usuario.")
+            status = d.get("status")
+            if status == "downloading":
+                total_bytes = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                speed = d.get("speed") or 0
+                eta = d.get("eta") or 0
+                percent = (downloaded / total_bytes) * 100.0 if total_bytes > 0 else 0.0
+                speed_str = format_speed(speed)
+                eta_str = format_seconds(eta)
+                size_str = f"{format_bytes(downloaded)} / {format_bytes(total_bytes)}"
+                if self._on_subitem_update is not None and item_key is not None:
+                    title_txt = item_title_ref[0] if item_title_ref else "Descarga"
+                    detail_txt = f"{percent:.1f}%  •  {speed_str}  •  ETA: {eta_str}  •  {size_str}"
+                    self._on_subitem_update(item_key, title_txt, percent, detail_txt, "active")
+                    return
+                self._on_progress(percent, speed_str, eta_str, size_str)
+                if concurrency > 1 and batch_state is not None and state_lock is not None:
+                    with state_lock:
+                        active_n = max(1, batch_state.get("active_now", 1))
+                    self._on_status(f"Descargando ({active_n} en paralelo): {percent:.1f}% ({speed_str})")
+                else:
+                    self._on_status(f"Descargando: {percent:.1f}% ({speed_str})")
+            elif status == "finished":
+                filename = d.get("filename")
+                if filename:
+                    item_state["last_file"] = str(filename)
+                    self._last_downloaded_file = str(filename)
+                ffmpeg_msg = (
+                    "Procesando y convirtiendo audio con FFmpeg..."
+                    if self.mode == "audio"
+                    else "Uniendo video y audio en máxima calidad con FFmpeg..."
+                )
+                if self._on_subitem_update is not None and item_key is not None:
+                    title_txt = item_title_ref[0] if item_title_ref else "Descarga"
+                    self._on_subitem_update(item_key, title_txt, 100.0, ffmpeg_msg, "active")
+                else:
+                    self._on_status(ffmpeg_msg)
+
+        def _postprocessor(d: Dict[str, Any]):
+            if d.get("status") == "finished":
+                info = d.get("info_dict") or {}
+                fp = info.get("filepath") or d.get("filepath")
+                if fp and os.path.exists(fp):
+                    item_state["last_file"] = str(fp)
+                    self._last_downloaded_file = str(fp)
+
+        return _progress, _postprocessor
+
+    def _call_build_ydl_opts(
+        self,
+        outtmpl: Any,
+        temp_dir: Path,
+        home_dir: Path,
+        media_info: Dict[str, Any],
+        media_url: str,
+        progress_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+        postprocessor_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "archive_path": None,
+            "temp_dir": temp_dir,
+            "home_dir": home_dir,
+            "media_info": media_info,
+            "media_url": media_url,
+        }
+        if progress_hook is not None and postprocessor_hook is not None:
+            try:
+                return self._build_ydl_opts_fn(
+                    outtmpl,
+                    progress_hooks=[progress_hook],
+                    postprocessor_hooks=[postprocessor_hook],
+                    **kwargs,
+                )
+            except TypeError:
+                pass
+        return self._build_ydl_opts_fn(outtmpl, **kwargs)
+
+    def _default_fetch_date(self, video_url: str) -> Optional[date]:
+        session = getattr(self._http_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._http_local.session = session
+        pub = fetch_video_publish_date(video_url, session=session)
+        if pub is not None:
+            return pub
+        return self._fetch_date_via_extract(video_url)
 
     def cancel(self):
         self._local_cancelled = True
@@ -331,7 +621,10 @@ class DownloadEngine:
             filename = d.get("filename")
             if filename:
                 self._last_downloaded_file = str(filename)
-            self._on_status("Uniendo video y audio en máxima calidad con FFmpeg...")
+            if self.mode == "audio":
+                self._on_status("Procesando y convirtiendo audio con FFmpeg...")
+            else:
+                self._on_status("Uniendo video y audio en máxima calidad con FFmpeg...")
 
     def postprocessor_hook(self, d: Dict[str, Any]):
         if d.get("status") == "finished":
@@ -679,6 +972,183 @@ class DownloadEngine:
 
         return channel_title, items_to_download
 
+    @staticmethod
+    def _update_channel_date_streak(
+        verdict: str,
+        url_type: UrlType,
+        forced_cat: str,
+        older_streak_by_cat: Dict[str, int],
+        exhausted_cats: set,
+    ):
+        if url_type != UrlType.CHANNEL:
+            return
+        if verdict == "before":
+            streak = older_streak_by_cat.get(forced_cat, 0) + 1
+            older_streak_by_cat[forced_cat] = streak
+            if streak >= 3:
+                exhausted_cats.add(forced_cat)
+        elif verdict in ("in_range", "after"):
+            older_streak_by_cat[forced_cat] = 0
+
+    def _narrow_channel_entries_by_date(
+        self,
+        items_to_download: List[Tuple[str, Dict[str, Any]]],
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], int, Dict[str, Optional[date]]]:
+        """Acota las pestañas grandes de un canal por búsqueda binaria (O(log N)) preservando videos fijados."""
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        cat_order: List[str] = []
+        for cat_name, entry in items_to_download:
+            if cat_name not in grouped:
+                grouped[cat_name] = []
+                cat_order.append(cat_name)
+            grouped[cat_name].append(entry)
+
+        narrowed: List[Tuple[str, Dict[str, Any]]] = []
+        skipped_count = 0
+        probed_dates: Dict[str, Optional[date]] = {}
+        probe_cache: Dict[str, Optional[date]] = {}
+
+        def get_entry_date(entry_obj: Dict[str, Any]) -> Optional[date]:
+            d = extract_entry_date(entry_obj)
+            if d is not None:
+                return d
+            url = self._entry_target_url(entry_obj)
+            if not url:
+                return None
+            if url not in probe_cache:
+                probe_cache[url] = self._fetch_date_fn(url)
+                probed_dates[url] = probe_cache[url]
+            return probe_cache[url]
+
+        for cat_name in cat_order:
+            tab_entries = grouped[cat_name]
+            n = len(tab_entries)
+            if n <= 20:
+                narrowed.extend((cat_name, e) for e in tab_entries)
+                continue
+
+            if self.is_cancelled():
+                break
+
+            self._on_status(f"Ubicando rango de fechas en '{cat_name}' ({n} elementos)...")
+            pinned = min(3, n)
+
+            def probe_near(idx: int, lo_b: int, hi_b: int, entries=tab_entries) -> Optional[Tuple[int, date]]:
+                d = get_entry_date(entries[idx])
+                if d is not None:
+                    return idx, d
+                for offset in (1, 2, 3, 4, 6, 10, 16, 28, 48):
+                    for cand in (idx + offset, idx - offset):
+                        if lo_b <= cand < hi_b:
+                            dc = get_entry_date(entries[cand])
+                            if dc is not None:
+                                return cand, dc
+                return None
+
+            # Atajo O(1): si el más antiguo de la pestaña sigue siendo posterior a date_to,
+            # o el más reciente sigue siendo anterior a date_from, descartamos toda la pestaña no fijada.
+            if self.date_to is not None and pinned < n:
+                oldest_probe = probe_near(n - 1, pinned, n)
+                if oldest_probe is not None and oldest_probe[1] > self.date_to:
+                    kept_slice = tab_entries[:pinned]
+                    skipped_count += max(0, n - len(kept_slice))
+                    narrowed.extend((cat_name, e) for e in kept_slice)
+                    continue
+
+            if self.date_from is not None and pinned < n:
+                newest_probe = probe_near(pinned, pinned, n)
+                if newest_probe is not None and newest_probe[1] < self.date_from:
+                    kept_slice = tab_entries[:pinned]
+                    skipped_count += max(0, n - len(kept_slice))
+                    narrowed.extend((cat_name, e) for e in kept_slice)
+                    continue
+
+            start_idx = pinned
+            cancelled = False
+            if self.date_to is not None:
+                lo, hi = pinned, n
+                while lo < hi:
+                    if self.is_cancelled():
+                        cancelled = True
+                        break
+                    mid = (lo + hi) // 2
+                    found = probe_near(mid, lo, hi)
+                    if found is None:
+                        # Conserva el límite inferior ya demostrado (todo índice < lo es > date_to)
+                        break
+                    near_idx, near_date = found
+                    if near_date > self.date_to:
+                        lo = near_idx + 1
+                    else:
+                        hi = near_idx
+                if not cancelled:
+                    start_idx = max(pinned, lo - 2)
+
+            if cancelled:
+                narrowed.extend((cat_name, e) for e in tab_entries)
+                continue
+
+            end_idx = n
+            if self.date_from is not None and start_idx < n:
+                lo, hi = start_idx, n
+                while lo < hi:
+                    if self.is_cancelled():
+                        cancelled = True
+                        break
+                    mid = (lo + hi) // 2
+                    found = probe_near(mid, lo, hi)
+                    if found is None:
+                        # Conserva el límite superior ya demostrado (todo índice >= hi es < date_from)
+                        break
+                    near_idx, near_date = found
+                    if near_date >= self.date_from:
+                        lo = near_idx + 1
+                    else:
+                        hi = near_idx
+                if not cancelled:
+                    end_idx = min(n, hi + 3)
+
+            if cancelled:
+                kept_slice = tab_entries[:pinned] + tab_entries[start_idx:]
+            else:
+                kept_slice = tab_entries[:pinned] + (tab_entries[start_idx:end_idx] if start_idx < end_idx else [])
+            skipped_count += max(0, n - len(kept_slice))
+            narrowed.extend((cat_name, e) for e in kept_slice)
+
+        return narrowed, skipped_count, probed_dates
+
+    def _preprobe_playlist_dates(
+        self,
+        items_to_download: List[Tuple[str, Dict[str, Any]]],
+    ) -> Dict[str, Optional[date]]:
+        """Pre-consulta fechas faltantes en playlists usando hilos paralelos ligeros."""
+        undated_urls: List[str] = []
+        seen_urls = set()
+        for _cat, entry in items_to_download:
+            if extract_entry_date(entry) is not None:
+                continue
+            url = self._entry_target_url(entry)
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                undated_urls.append(url)
+
+        if len(undated_urls) <= 3:
+            return {}
+
+        self._on_status(f"Consultando fechas de la playlist ({len(undated_urls)} elementos)...")
+        probed: Dict[str, Optional[date]] = {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {pool.submit(self._fetch_date_fn, u): u for u in undated_urls}
+            for fut in as_completed(futures):
+                if self.is_cancelled():
+                    break
+                url = futures[fut]
+                try:
+                    probed[url] = fut.result()
+                except Exception:
+                    probed[url] = None
+        return probed
+
     def download_batch(self, url_type: UrlType):
         items_to_download: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -717,20 +1187,57 @@ class DownloadEngine:
         if total_items == 0:
             raise ValueError("No se encontraron videos en las pestañas seleccionadas.")
 
-        self._on_status(f"Descargando {total_items} elementos en '{channel_root}'...")
+        filtered_out_count = 0
 
-        claimed_disk_files = set()
-        downloaded_count = 0
-        skipped_count = 0
-        failed_count = 0
-        last_error_msg = ""
-        temp_dir = ensure_hidden_temp_dir(self.target_dir, self._worker_id)
+        date_filter_active = self.date_from is not None or self.date_to is not None
+        probed_dates_by_url: Dict[str, Optional[date]] = {}
+        if date_filter_active and url_type == UrlType.CHANNEL:
+            items_to_download, binary_skipped, probed_dates_by_url = self._narrow_channel_entries_by_date(
+                items_to_download
+            )
+            filtered_out_count += binary_skipped
+            total_items = len(items_to_download)
+        elif date_filter_active and url_type == UrlType.PLAYLIST:
+            probed_dates_by_url = self._preprobe_playlist_dates(items_to_download)
 
-        for idx, (forced_cat, entry) in enumerate(items_to_download, 1):
+        if total_items == 0 and filtered_out_count > 0:
+            self._on_all_completed(str(channel_root))
+            self._on_status(
+                f"Sin videos dentro del rango de fechas seleccionado ({filtered_out_count} omitidos por fecha)."
+            )
+            return
+
+        concurrency = self._resolve_max_concurrent()
+        if concurrency > 1:
+            self._on_status(f"Descargando {total_items} elementos ({concurrency} en paralelo) en '{channel_root}'...")
+        else:
+            self._on_status(f"Descargando {total_items} elementos en '{channel_root}'...")
+
+        state_lock = threading.Lock()
+        batch_state: Dict[str, Any] = {
+            "claimed_disk_files": set(),
+            "in_flight_targets": set(),
+            "existing_disk_files": existing_disk_files,
+            "downloaded_count": 0,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "filtered_out_count": filtered_out_count,
+            "protected_skipped_count": 0,
+            "processed_count": 0,
+            "active_now": 0,
+            "last_error_msg": "",
+            "older_streak_by_cat": {},
+            "exhausted_cats": set(),
+        }
+
+        def _process_batch_entry(idx: int, forced_cat: str, entry: Dict[str, Any]):
             if self.is_cancelled():
-                break
+                return
 
-            self._last_downloaded_file = None
+            with state_lock:
+                if date_filter_active and url_type == UrlType.CHANNEL and forced_cat in batch_state["exhausted_cats"]:
+                    return
+
             entry_id = entry.get("id")
             if entry_id:
                 entry_url = f"https://www.youtube.com/watch?v={entry_id}"
@@ -738,57 +1245,172 @@ class DownloadEngine:
                 entry_url = entry.get("webpage_url") or entry.get("url") or ""
 
             if not entry_url:
-                continue
+                return
 
             entry_title = entry.get("title", f"Elemento #{idx}")
-            pre_quality = self.quality if self.mode == "video" else f"{self.audio_bitrate}k"
-            _, expected_entry_stem, _ = PathOrganizer.get_output_paths(
-                self.target_dir,
-                entry if isinstance(entry, dict) else {"title": entry_title},
-                download_type=url_type.value,
-                playlist_title=container_title if url_type == UrlType.PLAYLIST else None,
-                channel_name=container_title if url_type == UrlType.CHANNEL else None,
-                quality_tag=pre_quality,
-                forced_category=forced_cat if url_type == UrlType.CHANNEL else None,
-                mode=self.mode,
-                playlist_index=idx if url_type == UrlType.PLAYLIST else None,
-                audio_format=self.audio_format,
-            )
+            if is_protected_entry(entry):
+                with state_lock:
+                    batch_state["protected_skipped_count"] += 1
+                    batch_state["processed_count"] += 1
+                    done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {entry_title} · Omitido protegido")
+                self._on_status(f"[{done_n}/{total_items}] Omitido · Protegido / Solo miembros: {entry_title}")
+                return
 
-            matched_disk_file = is_item_already_on_disk(
-                entry_title,
-                entry_id,
-                existing_disk_files,
-                claimed_files=claimed_disk_files,
-                expected_stem=expected_entry_stem,
-            )
-            if matched_disk_file and matched_disk_file.exists() and matched_disk_file.stat().st_size > 0:
-                claimed_disk_files.add(str(matched_disk_file))
-                skipped_count += 1
-                self._on_batch_progress(idx, total_items, f"[{forced_cat}] {entry_title} (Ya en disco)")
-                self._on_status(f"[{idx}/{total_items}] Omitiendo (ya existe en disco): {entry_title}")
-                q_match = re.search(r"\[(\d+p|\d+kbps|best)\]", matched_disk_file.stem, re.IGNORECASE)
-                disk_quality = q_match.group(1) if q_match else str(self.quality)
-                self._record_history_fn(
-                    entry_title,
-                    str(matched_disk_file),
-                    entry.get("thumbnail") or "",
-                    disk_quality,
-                    video_id=entry_id,
-                    url=entry_url,
-                    media_info=entry,
+            flat_date: Optional[date] = None
+            pre_checked_missing = False
+            if date_filter_active:
+                flat_date = extract_entry_date(entry)
+                if flat_date is None and entry_url in probed_dates_by_url:
+                    flat_date = probed_dates_by_url[entry_url]
+                    if flat_date is None:
+                        pre_checked_missing = True
+                elif flat_date is None and not self._uses_custom_extract_only:
+                    flat_date = self._fetch_date_fn(entry_url)
+                    with state_lock:
+                        probed_dates_by_url[entry_url] = flat_date
+                    if flat_date is None:
+                        pre_checked_missing = True
+
+                if pre_checked_missing:
+                    with state_lock:
+                        batch_state["filtered_out_count"] += 1
+                        batch_state["processed_count"] += 1
+                        done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                    self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {entry_title} (Omitido por fecha)")
+                    self._on_status(f"[{done_n}/{total_items}] Omitiendo (sin fecha de publicación): {entry_title}")
+                    return
+
+                if flat_date is not None:
+                    flat_verdict = evaluate_date_filter(flat_date, self.date_from, self.date_to)
+                    if flat_verdict in ("before", "after"):
+                        with state_lock:
+                            batch_state["filtered_out_count"] += 1
+                            batch_state["processed_count"] += 1
+                            done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                            self._update_channel_date_streak(
+                                flat_verdict,
+                                url_type,
+                                forced_cat,
+                                batch_state["older_streak_by_cat"],
+                                batch_state["exhausted_cats"],
+                            )
+                        self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {entry_title} (Omitido por fecha)")
+                        self._on_status(
+                            f"[{done_n}/{total_items}] Omitiendo por fecha ({flat_date.isoformat()}): {entry_title}"
+                        )
+                        return
+                    with state_lock:
+                        self._update_channel_date_streak(
+                            flat_verdict,
+                            url_type,
+                            forced_cat,
+                            batch_state["older_streak_by_cat"],
+                            batch_state["exhausted_cats"],
+                        )
+
+            if not date_filter_active or flat_date is not None:
+                pre_quality = self.quality if self.mode == "video" else f"{self.audio_bitrate}k"
+                _, expected_entry_stem, _ = PathOrganizer.get_output_paths(
+                    self.target_dir,
+                    entry if isinstance(entry, dict) else {"title": entry_title},
+                    download_type=url_type.value,
+                    playlist_title=container_title if url_type == UrlType.PLAYLIST else None,
+                    channel_name=container_title if url_type == UrlType.CHANNEL else None,
+                    quality_tag=pre_quality,
+                    forced_category=forced_cat if url_type == UrlType.CHANNEL else None,
+                    mode=self.mode,
+                    playlist_index=idx if url_type == UrlType.PLAYLIST else None,
+                    audio_format=self.audio_format,
                 )
-                continue
 
-            self._on_batch_progress(idx, total_items, f"[{forced_cat}] {entry_title}")
-            self._on_status(f"[{idx}/{total_items}] Analizando: {entry_title}")
+                skip_file: Optional[Path] = None
+                with state_lock:
+                    matched_disk_file = is_item_already_on_disk(
+                        entry_title,
+                        entry_id,
+                        batch_state["existing_disk_files"],
+                        claimed_files=batch_state["claimed_disk_files"],
+                        expected_stem=expected_entry_stem,
+                    )
+                    if matched_disk_file and matched_disk_file.exists() and matched_disk_file.stat().st_size > 0:
+                        batch_state["claimed_disk_files"].add(str(matched_disk_file))
+                        batch_state["skipped_count"] += 1
+                        batch_state["processed_count"] += 1
+                        done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                        skip_file = matched_disk_file
+                if skip_file is not None:
+                    self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {entry_title} (Ya en disco)")
+                    self._on_status(f"[{done_n}/{total_items}] Omitiendo (ya existe en disco): {entry_title}")
+                    q_match = re.search(r"\[(\d+p|\d+kbps|best)\]", skip_file.stem, re.IGNORECASE)
+                    disk_quality = q_match.group(1) if q_match else str(self.quality)
+                    with state_lock:
+                        self._record_history_fn(
+                            entry_title,
+                            str(skip_file),
+                            entry.get("thumbnail") or "",
+                            disk_quality,
+                            video_id=entry_id,
+                            url=entry_url,
+                            media_info=entry,
+                        )
+                    return
 
-            video_info = self._extract_metadata_fn(entry_url) or entry
+            if concurrency == 1:
+                self._on_batch_progress(idx, total_items, f"[{forced_cat}] {entry_title}")
+                self._on_status(f"[{idx}/{total_items}] Analizando: {entry_title}")
+
+            with state_lock:
+                cached_info = self._metadata_cache.pop(entry_url, None)
+            video_info = cached_info or self._extract_metadata_fn(entry_url) or entry
             item_title = video_info.get("title") or entry_title
             item_thumbnail = video_info.get("thumbnail") or entry.get("thumbnail") or ""
             target_vid_id = video_info.get("id") or entry_id
+
+            if is_protected_entry(video_info):
+                with state_lock:
+                    batch_state["protected_skipped_count"] += 1
+                    batch_state["processed_count"] += 1
+                    done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title} · Omitido protegido")
+                self._on_status(f"[{done_n}/{total_items}] Omitido · Protegido / Solo miembros: {item_title}")
+                return
+
+            if date_filter_active and flat_date is None:
+                pub_date = extract_entry_date(video_info)
+                verdict = evaluate_date_filter(pub_date, self.date_from, self.date_to)
+                if verdict != "in_range":
+                    with state_lock:
+                        batch_state["filtered_out_count"] += 1
+                        batch_state["processed_count"] += 1
+                        done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                        self._update_channel_date_streak(
+                            verdict,
+                            url_type,
+                            forced_cat,
+                            batch_state["older_streak_by_cat"],
+                            batch_state["exhausted_cats"],
+                        )
+                    self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title} (Omitido por fecha)")
+                    if verdict == "missing" or pub_date is None:
+                        self._on_status(f"[{done_n}/{total_items}] Omitiendo (sin fecha de publicación): {item_title}")
+                    else:
+                        self._on_status(
+                            f"[{done_n}/{total_items}] Omitiendo por fecha ({pub_date.isoformat()}): {item_title}"
+                        )
+                    return
+                with state_lock:
+                    self._update_channel_date_streak(
+                        verdict,
+                        url_type,
+                        forced_cat,
+                        batch_state["older_streak_by_cat"],
+                        batch_state["exhausted_cats"],
+                    )
+
             if target_vid_id and item_title:
-                record_archive_title(target_vid_id, item_title)
+                with state_lock:
+                    record_archive_title(target_vid_id, item_title)
 
             quality_tag = detect_actual_quality_tag(video_info, self.quality, self.mode, self.audio_bitrate)
             target_folder, file_stem, _ = PathOrganizer.get_output_paths(
@@ -807,51 +1429,108 @@ class DownloadEngine:
 
             ext = "mp4" if self.mode == "video" else self.audio_format
             candidate_file = target_folder / f"{file_stem}.{ext}"
-            if candidate_file.exists() and candidate_file.stat().st_size > 0:
-                if str(candidate_file) in claimed_disk_files:
-                    file_stem = resolve_unique_stem(target_folder, file_stem, ext)
-                    candidate_file = target_folder / f"{file_stem}.{ext}"
-                else:
-                    claimed_disk_files.add(str(candidate_file))
-                    skipped_count += 1
-                    self._on_batch_progress(idx, total_items, f"[{forced_cat}] {item_title} (Ya en disco)")
-                    self._on_status(f"[{idx}/{total_items}] Omitiendo (ya existe en disco): {item_title}")
+            claimed_target_str: Optional[str] = None
+            skip_existing_file: Optional[Path] = None
+
+            with state_lock:
+                if candidate_file.exists() and candidate_file.stat().st_size > 0:
+                    if str(candidate_file) in batch_state["claimed_disk_files"]:
+                        file_stem = resolve_unique_stem(target_folder, file_stem, ext)
+                        candidate_file = target_folder / f"{file_stem}.{ext}"
+                    else:
+                        batch_state["claimed_disk_files"].add(str(candidate_file))
+                        batch_state["skipped_count"] += 1
+                        batch_state["processed_count"] += 1
+                        done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                        skip_existing_file = candidate_file
+                if skip_existing_file is None:
+                    while (
+                        str(candidate_file) in batch_state["in_flight_targets"]
+                        or str(candidate_file) in batch_state["claimed_disk_files"]
+                    ):
+                        file_stem = resolve_unique_stem(target_folder, file_stem, ext)
+                        candidate_file = target_folder / f"{file_stem}.{ext}"
+                    claimed_target_str = str(candidate_file)
+                    batch_state["in_flight_targets"].add(claimed_target_str)
+
+            if skip_existing_file is not None:
+                self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title} (Ya en disco)")
+                self._on_status(f"[{done_n}/{total_items}] Omitiendo (ya existe en disco): {item_title}")
+                with state_lock:
                     self._record_history_fn(
                         item_title,
-                        str(candidate_file),
+                        str(skip_existing_file),
                         item_thumbnail,
                         quality_tag,
                         video_id=target_vid_id,
                         url=entry_url,
                         media_info=video_info,
                     )
-                    continue
+                return
 
+            item_temp_id = self._worker_id if concurrency == 1 else f"{self._worker_id}_item_{idx}"
+            item_temp_dir = ensure_hidden_temp_dir(self.target_dir, item_temp_id)
             outtmpl = {
                 "default": f"{file_stem}.%(ext)s",
-                "subtitle": str(temp_dir / f"{file_stem}.%(ext)s"),
-                "thumbnail": str(temp_dir / f"{file_stem}.%(ext)s"),
+                "subtitle": str(item_temp_dir / f"{file_stem}.%(ext)s"),
+                "thumbnail": str(item_temp_dir / f"{file_stem}.%(ext)s"),
             }
-            ydl_opts = self._build_ydl_opts_fn(
+
+            item_key = f"item_{idx}_{target_vid_id or id(entry)}"
+            title_ref = [item_title]
+            use_item_hooks = concurrency > 1 or self._on_subitem_update is not None
+
+            item_state: Dict[str, Optional[str]] = {"last_file": None}
+            p_hook, pp_hook = self._build_item_hooks(
+                item_state,
+                batch_state=batch_state,
+                state_lock=state_lock,
+                concurrency=concurrency,
+                item_key=item_key,
+                item_title_ref=title_ref,
+            )
+            ydl_opts = self._call_build_ydl_opts(
                 outtmpl,
-                archive_path=None,
-                temp_dir=temp_dir,
+                temp_dir=item_temp_dir,
                 home_dir=target_folder,
                 media_info=video_info,
                 media_url=entry_url,
+                progress_hook=p_hook if use_item_hooks else None,
+                postprocessor_hook=pp_hook if use_item_hooks else None,
             )
 
+            active_incremented = False
+            subitem_opened = False
+            subitem_final_state = "finished"
             try:
+                if concurrency == 1:
+                    self._last_downloaded_file = None
+                else:
+                    with state_lock:
+                        batch_state["active_now"] += 1
+                        active_incremented = True
+
+                if self._on_subitem_update is not None:
+                    subitem_opened = True
+                    self._on_subitem_update(item_key, title_ref[0], 0.0, "Iniciando descarga...", "active")
+
                 preferred_client = video_info.get("_working_client") if isinstance(video_info, dict) else None
                 self._execute_download_fn(entry_url, ydl_opts, preferred_client=preferred_client)
                 final_f = None
+                last_item_file = item_state["last_file"] or (self._last_downloaded_file if concurrency == 1 else None)
                 if candidate_file.exists() and candidate_file.stat().st_size > 0:
                     final_f = str(candidate_file)
-                elif self._last_downloaded_file and os.path.exists(self._last_downloaded_file) and not str(self._last_downloaded_file).startswith(str(temp_dir)) and os.path.getsize(self._last_downloaded_file) > 0:
-                    final_f = str(self._last_downloaded_file)
+                elif (
+                    last_item_file
+                    and os.path.exists(last_item_file)
+                    and not str(last_item_file).startswith(str(item_temp_dir))
+                    and os.path.getsize(last_item_file) > 0
+                ):
+                    final_f = str(last_item_file)
                 else:
                     recent = [
-                        p for p in target_folder.glob(f"*{file_stem[:20]}*.{ext}")
+                        p
+                        for p in target_folder.glob(f"*{file_stem[:20]}*.{ext}")
                         if p.is_file() and p.stat().st_size > 0
                     ]
                     if recent:
@@ -865,40 +1544,114 @@ class DownloadEngine:
                     if pub_ts:
                         apply_publication_timestamps(final_f, pub_ts)
 
-                downloaded_count += 1
-                claimed_disk_files.add(str(final_f))
-                existing_disk_files.append(Path(final_f))
-                self._record_history_fn(
-                    item_title,
-                    final_f,
-                    item_thumbnail,
-                    quality_tag,
-                    video_id=target_vid_id,
-                    url=entry_url,
-                    media_info=video_info,
-                )
+                with state_lock:
+                    batch_state["downloaded_count"] += 1
+                    batch_state["processed_count"] += 1
+                    done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                    batch_state["claimed_disk_files"].add(str(final_f))
+                    batch_state["existing_disk_files"].append(Path(final_f))
+                    self._record_history_fn(
+                        item_title,
+                        final_f,
+                        item_thumbnail,
+                        quality_tag,
+                        video_id=target_vid_id,
+                        url=entry_url,
+                        media_info=video_info,
+                    )
                 self._on_item_completed(final_f)
+                if concurrency > 1:
+                    self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title}")
             except Exception as item_err:
                 if self.is_cancelled():
-                    break
-                failed_count += 1
-                last_error_msg = clean_ansi(str(item_err))
-                logger.warning("[Downfry] Error descargando elemento %d (%s): %s", idx, item_title, last_error_msg)
-                continue
+                    subitem_final_state = "cancelled"
+                    return
+                if is_protected_or_members_error(item_err):
+                    subitem_final_state = "finished"
+                    with state_lock:
+                        batch_state["protected_skipped_count"] += 1
+                        batch_state["processed_count"] += 1
+                        done_n = idx if concurrency == 1 else batch_state["processed_count"]
+                    self._on_batch_progress(done_n, total_items, f"[{forced_cat}] {item_title} · Omitido protegido")
+                    self._on_status(f"[{done_n}/{total_items}] Omitido · Protegido / Solo miembros: {item_title}")
+                    logger.info("[Downfry] Omitido elemento %d (%s): protegido por DRM o solo miembros", idx, item_title)
+                    return
+                subitem_final_state = "error"
+                with state_lock:
+                    batch_state["failed_count"] += 1
+                    batch_state["processed_count"] += 1
+                    batch_state["last_error_msg"] = clean_ansi(str(item_err))
+                logger.warning("[Downfry] Error descargando elemento %d (%s): %s", idx, item_title, batch_state["last_error_msg"])
             finally:
-                purge_temp_dir(temp_dir)
+                if subitem_opened and self._on_subitem_update is not None:
+                    self._on_subitem_update(item_key, title_ref[0], 100.0, "", subitem_final_state)
+                with state_lock:
+                    if active_incremented:
+                        batch_state["active_now"] = max(0, batch_state["active_now"] - 1)
+                    if claimed_target_str:
+                        batch_state["in_flight_targets"].discard(claimed_target_str)
+                purge_temp_dir(item_temp_dir)
 
+        if concurrency <= 1:
+            for idx, (forced_cat, entry) in enumerate(items_to_download, 1):
+                if self.is_cancelled():
+                    break
+                _process_batch_entry(idx, forced_cat, entry)
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [
+                    pool.submit(_process_batch_entry, idx, forced_cat, entry)
+                    for idx, (forced_cat, entry) in enumerate(items_to_download, 1)
+                ]
+                for fut in as_completed(futures):
+                    if self.is_cancelled():
+                        for pending in futures:
+                            pending.cancel()
+                        break
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        logger.warning("[Downfry] Error inesperado en tarea paralela: %s", clean_ansi(exc))
+
+        downloaded_count = batch_state["downloaded_count"]
+        skipped_count = batch_state["skipped_count"]
+        failed_count = batch_state["failed_count"]
+        filtered_out_count = batch_state["filtered_out_count"]
+        protected_skipped_count = batch_state["protected_skipped_count"]
+        last_error_msg = batch_state["last_error_msg"]
         total_done = downloaded_count + skipped_count
         if self.is_cancelled():
             self._on_status("Descarga de la lista/canal detenida por el usuario.")
+        elif total_done == 0 and failed_count == 0 and filtered_out_count > 0 and protected_skipped_count == 0:
+            self._on_all_completed(str(channel_root))
+            self._on_status(f"Sin videos dentro del rango de fechas seleccionado ({filtered_out_count} omitidos por fecha).")
+        elif total_done == 0 and failed_count == 0 and protected_skipped_count > 0:
+            self._on_all_completed(str(channel_root))
+            self._on_status(
+                f"Sin videos descargables · {protected_skipped_count} protegidos o solo miembros omitidos."
+            )
         elif total_done == 0 and failed_count > 0:
             raise ValueError(f"No se pudo descargar ningún video (0/{total_items}). Último error: {last_error_msg}")
         else:
             self._on_all_completed(str(channel_root))
             if failed_count == 0:
-                self._on_status(f"¡Completados {total_items} de {total_items} ({downloaded_count} nuevos, {skipped_count} ya en disco)!")
+                extras = []
+                if filtered_out_count > 0:
+                    extras.append(f"{filtered_out_count} omitidos por fecha")
+                if protected_skipped_count > 0:
+                    extras.append(f"{protected_skipped_count} protegidos o solo miembros omitidos")
+                if extras:
+                    extra_txt = ", ".join(extras)
+                    self._on_status(
+                        f"¡Completados {total_done} de {total_items} ({downloaded_count} nuevos, {skipped_count} ya en disco, {extra_txt})!"
+                    )
+                else:
+                    self._on_status(f"¡Completados {total_items} de {total_items} ({downloaded_count} nuevos, {skipped_count} ya en disco)!")
             else:
-                self._on_status(f"Finalizado: {total_done}/{total_items} listos ({failed_count} fallaron: {last_error_msg})")
+                prot_suffix = f", {protected_skipped_count} protegidos omitidos" if protected_skipped_count > 0 else ""
+                self._on_status(
+                    f"Finalizado: {total_done}/{total_items} listos ({failed_count} fallaron{prot_suffix}: {last_error_msg})"
+                )
 
     def build_ydl_opts(
         self,
@@ -964,10 +1717,15 @@ class DownloadEngine:
         postprocessors: List[Dict[str, Any]] = []
 
         if self.mode == "audio":
+            if self.audio_format == "m4a":
+                ydl_opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+            elif self.audio_format == "opus":
+                ydl_opts["format"] = "bestaudio[acodec^=opus]/bestaudio/best"
+            effective_quality = self.audio_bitrate if self.audio_format == "mp3" else "0"
             postprocessors.append({
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": self.audio_format,
-                "preferredquality": self.audio_bitrate,
+                "preferredquality": effective_quality,
             })
         else:
             ydl_opts["merge_output_format"] = "mp4"

@@ -1,6 +1,6 @@
-# 🍟 Downfry — YouTube Media Downloader para Windows 11 (`v1.0`)
+# 🍟 Downfry — YouTube Media Downloader para Windows 11 (`v1.1`)
 
-[![GitHub Release](https://img.shields.io/github/v/release/dafryn07/downfry?style=flat-square&color=00C896)](https://github.com/dafryn07/downfry/releases/tag/v1.0)
+[![GitHub Release](https://img.shields.io/github/v/release/dafryn07/downfry?style=flat-square&color=00C896)](https://github.com/dafryn07/downfry/releases/tag/v1.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-00A8E8.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(64--bit)-blue?style=flat-square)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-blue?style=flat-square)](#)
@@ -9,10 +9,10 @@
 
 ## ⬇️ Descarga Rápida para Windows (Portable con `Downfry.exe`)
 
-👉 **[Ir a la descarga de Downfry v1.0](https://github.com/dafryn07/downfry/releases/tag/v1.0)**  
+👉 **[Ir a la descarga de Downfry v1.1](https://github.com/dafryn07/downfry/releases/tag/v1.1)**  
 📋 **[Ver todos los Releases](https://github.com/dafryn07/downfry/releases)**
 
-1. En la página del Release, baja a la sección **Assets** y descarga **`Downfry-v1.0-Windows-Portable.zip`**.
+1. En la página del Release, baja a la sección **Assets** y descarga **`Downfry-v1.1-Windows-Portable.zip`**.
 2. Haz clic derecho sobre el `.zip` y elige **Extraer todo...** en cualquier carpeta.
 3. Abre la carpeta extraída y haz doble clic en **`Downfry.exe`**. *(No necesitas instalar Python ni FFmpeg.)*
 
@@ -30,11 +30,11 @@ Downfry te permite descargar videos, shorts, directos, playlists y canales compl
 
 ### 🎬 Descarga Multimedia Potente y Flexible
 - **Formatos de Video**: Descargas en MP4 hasta 4K UHD (2160p), 2K (1440p), 1080p Full HD, 720p HD, 480p, 360p, 240p y 144p, con soporte de resolución efectiva para videos verticales (Shorts 9:16), ultrawide y cuadrados.
-- **Extracción de Audio de Alta Fidelidad**: MP3, M4A (AAC), OPUS, FLAC o WAV a 320 kbps, 256 kbps, 192 kbps o 128 kbps con carátula oficial incrustada.
+- **Extracción de Audio Nativa y Ligera**: `M4A` (AAC) por defecto con copia directa del stream de YouTube sin recodificar (`M4A`, `OPUS`, `FLAC`, `WAV`), además de `MP3` con bitrates reales (`192`, `160`, `128`, `96`, `64 kbps`) y carátula oficial incrustada.
 - **Incrustación de Metadatos y Capítulos**: Etiquetas ID3/MP4 completas con título, artista/canal, fecha de publicación, descripción, miniatura en alta resolución y marcas de capítulos interactivos para VLC y reproductores del sistema.
 - **Subtítulos**: Incrustación de subtítulos disponibles en español e inglés directamente en el contenedor del video, con tolerancia ante límites HTTP 429.
 - **Timestamps NTFS Reales**: Conserva la fecha y hora original de publicación del video como Fecha de Creación y Modificación en Windows.
-- **Resiliencia Anti-Bloqueo Sin Cookies**: Cadena automática de clientes de extracción (`android_vr`, `ios`, `tv`, `default`) y limitador de velocidad configurable (`KB/s`, `MB/s`, `KiB/s`, `MiB/s`).
+- **Filtro por Rango de Fechas y Resiliencia Sin Cookies**: Filtrado rápido por fecha en playlists y canales (`Última semana`, `Último mes`, `Último año` o rango personalizado), omisión limpia de videos con DRM o solo para miembros, cadena automática de clientes y limitador de velocidad fijo en kilobits por segundo (`kbps`).
 
 ### 🧩 Plantillas Personalizables de Nombres y Organización Inteligente
 Desde **Configuración → Formato de nombres de archivo** puedes elegir presets listos, insertar o reordenar variables visualmente o editar la plantilla libremente con vista previa en vivo:
@@ -66,7 +66,7 @@ Al descargar **canales completos**, Downfry organiza el contenido automáticamen
 
 ### 🖥️ 5 Vistas Integradas en Fluent Design
 1. **Inicio**: Pegado rápido de enlaces, previsualización con miniatura/duración/capítulos, estimación de tamaño y espacio libre en disco, más detección inteligente de duplicados en descargas individuales.
-2. **Descargas**: Cola con límite configurable de descargas simultáneas (secuencial por defecto, hasta 5 en paralelo), barra de progreso global para listas/canales, reintento y cancelación segura.
+2. **Descargas**: Cola con hasta 10 descargas simultáneas reales (incluso dentro de playlists y canales) con sub-tarjetas en árbol por video, minimizado inteligente a la bandeja del sistema de Windows (`^`) con notificaciones, reintento y cancelación segura.
 3. **Historial y Registro Antiduplicados**: Acceso directo para abrir archivos con tu reproductor predeterminado, localizarlos en el Explorador, buscar por título o formato y gestionar los IDs del registro antiduplicados.
 4. **Papelera de Reciclaje**: Borrado seguro a carpeta oculta con retención configurable (`24h`, `3d`, `7d`, `14d`, `30d`, `60d`, `90d` o nunca) y restauración con un clic.
 5. **Configuración**: Carpeta predeterminada, tema Claro/Oscuro/Auto, metadatos y fecha de publicación, editor híbrido de nombres de archivo, límite de velocidad, descargas simultáneas, acceso a logs de diagnóstico y actualización del motor `yt-dlp`.
@@ -123,7 +123,7 @@ Para empaquetar Downfry como ejecutable independiente y generar el paquete `.zip
 ```bash
 python build_exe.py --zip
 ```
-El ejecutable se generará en `dist/Downfry/` y el paquete comprimido en `dist/Downfry-v1.0-Windows-Portable.zip`.
+El ejecutable se generará en `dist/Downfry/` y el paquete comprimido en `dist/Downfry-v1.1-Windows-Portable.zip`.
 
 ---
 

@@ -11,7 +11,6 @@ from qfluentwidgets import (
     SubtitleLabel,
     CaptionLabel,
     CardWidget,
-    ProgressBar,
     PushButton,
     InfoBar,
     InfoBarPosition,
@@ -47,41 +46,17 @@ class QueueView(QWidget):
         header_row.addWidget(header)
         header_row.addStretch()
 
-        self.clear_finished_btn = PushButton(FIF.DELETE, "Limpiar finalizadas", self)
-        self.clear_finished_btn.setEnabled(False)
-        self.clear_finished_btn.clicked.connect(self.clear_finished)
-        header_row.addWidget(self.clear_finished_btn)
-        main_layout.addLayout(header_row)
-
-        self.batch_card = CardWidget(self)
-        self.batch_card.setVisible(False)
-        bc_layout = QVBoxLayout(self.batch_card)
-        bc_layout.setContentsMargins(16, 12, 16, 12)
-        bc_layout.setSpacing(8)
-
-        self.batch_title_label = SubtitleLabel("Progreso de Lista / Canal", self.batch_card)
-        self.batch_title_label.setWordWrap(True)
-        bc_layout.addWidget(self.batch_title_label)
-
-        self.batch_progress_bar = ProgressBar(self.batch_card)
-        self.batch_progress_bar.setValue(0)
-        bc_layout.addWidget(self.batch_progress_bar)
-
-        status_row = QHBoxLayout()
-        self.batch_status_label = CaptionLabel("0 / 0 completados", self.batch_card)
-        self.batch_status_label.setWordWrap(True)
-        self.batch_status_label.setStyleSheet("color: #0078D4; font-weight: bold;")
-        status_row.addWidget(self.batch_status_label, stretch=1)
-
-        self.batch_cancel_btn = PushButton(FIF.CLOSE, "🛑 Detener / Cancelar Lista", self.batch_card)
+        self.batch_cancel_btn = PushButton(FIF.CLOSE, "Cancelar descarga", self)
         self.batch_cancel_btn.setStyleSheet(
-            "background-color: #D83B01; color: white; font-weight: bold; border-radius: 6px; padding: 4px 12px;"
+            "PushButton { background-color: #D83B01; color: white; font-weight: bold; "
+            "border-radius: 6px; padding: 6px 14px 6px 34px; } "
+            "PushButton:disabled { background-color: rgba(128, 128, 128, 0.25); "
+            "color: rgba(255, 255, 255, 0.45); }"
         )
+        self.batch_cancel_btn.setEnabled(False)
         self.batch_cancel_btn.clicked.connect(self._on_cancel_batch)
-        status_row.addWidget(self.batch_cancel_btn)
-
-        bc_layout.addLayout(status_row)
-        main_layout.addWidget(self.batch_card)
+        header_row.addWidget(self.batch_cancel_btn)
+        main_layout.addLayout(header_row)
 
         self.empty_card = CardWidget(self)
         empty_layout = QVBoxLayout(self.empty_card)
@@ -118,11 +93,11 @@ class QueueView(QWidget):
             val = int(config_manager.get("max_concurrent_downloads", 1))
         except (ValueError, TypeError):
             val = 1
-        return max(1, min(5, val))
+        return max(1, min(10, val))
 
-    def _refresh_clear_button(self):
-        has_finished = any(c.state in ("completed", "error", "cancelled") for c in self.item_cards)
-        self.clear_finished_btn.setEnabled(has_finished)
+    def _refresh_cancel_button(self):
+        has_active = bool(self.active_workers or self.pending_jobs or self.batch_workers)
+        self.batch_cancel_btn.setEnabled(has_active)
 
     def add_download(self, url: str, info: Dict[str, Any], options: Dict[str, Any]):
         self.empty_card.setVisible(False)
@@ -132,7 +107,12 @@ class QueueView(QWidget):
         target_dir = options.get("target_dir", "")
         is_batch = bool(info.get("is_playlist", False) or info.get("type") in ("playlist", "channel"))
 
-        item_card = DownloadItemCard(title, target_dir=target_dir, parent=self.items_container)
+        item_card = DownloadItemCard(
+            title,
+            target_dir=target_dir,
+            show_cancel_btn=not is_batch,
+            parent=self.items_container,
+        )
         self.item_cards.insert(0, item_card)
         self.items_layout.insertWidget(0, item_card)
 
@@ -141,29 +121,32 @@ class QueueView(QWidget):
             target_dir=target_dir,
             mode=options.get("mode", "video"),
             quality=options.get("quality", "best"),
-            audio_format=options.get("audio_format", "mp3"),
-            audio_bitrate=options.get("audio_bitrate", "320"),
+            audio_format=options.get("audio_format", "m4a"),
+            audio_bitrate=options.get("audio_bitrate", "128"),
             embed_subtitles=options.get("embed_subtitles", True),
             embed_thumbnail=options.get("embed_thumbnail", True),
             embed_metadata=options.get("embed_metadata", True),
             embed_chapters=options.get("embed_chapters", True),
             preserve_publish_date=options.get("preserve_publish_date", True),
             speed_limit_value=options.get("speed_limit_value", 0),
-            speed_limit_unit=options.get("speed_limit_unit", "MB/s"),
+            speed_limit_unit=options.get("speed_limit_unit", "kbps"),
             include_videos=options.get("include_videos", True),
             include_shorts=options.get("include_shorts", True),
             include_lives=options.get("include_lives", True),
+            date_from=options.get("date_from"),
+            date_to=options.get("date_to"),
             preloaded_info=info,
             parent=self,
         )
 
         worker.finished.connect(worker.deleteLater)
-        worker.progress_changed.connect(item_card.update_progress)
         worker.status_changed.connect(item_card.update_status)
 
         if is_batch:
             worker.batch_progress.connect(item_card.update_batch_progress)
-            worker.batch_progress.connect(self._on_batch_progress)
+            worker.subitem_updated.connect(item_card.update_subitem)
+        else:
+            worker.progress_changed.connect(item_card.update_progress)
 
         # En lotes, item_completed solo actualiza last_filepath sin marcar completada la tarjeta global
         worker.item_completed.connect(lambda fp, c=item_card: setattr(c, "last_filepath", fp))
@@ -189,7 +172,7 @@ class QueueView(QWidget):
             item_card.set_queued()
             self.pending_jobs.append((worker, item_card, title, is_batch))
 
-        self._refresh_clear_button()
+        self._refresh_cancel_button()
 
     def _start_worker(self, worker: DownloadWorker, item_card: DownloadItemCard, title: str, is_batch: bool):
         item_card.set_running()
@@ -197,12 +180,7 @@ class QueueView(QWidget):
         if is_batch:
             self.batch_workers.append(worker)
             self.current_batch_worker = worker
-            self.batch_progress_bar.setValue(0)
-            self.batch_status_label.setText("0 / 0 completados")
-            self.batch_status_label.setStyleSheet("color: #0078D4; font-weight: bold;")
-            self.batch_title_label.setText(f"Descargando colección: {title}")
-            self.batch_card.setVisible(True)
-            self.batch_cancel_btn.setEnabled(True)
+        self._refresh_cancel_button()
         worker.start()
 
     def _release_worker(self, worker: DownloadWorker):
@@ -210,14 +188,7 @@ class QueueView(QWidget):
             self.active_workers.remove(worker)
         if worker in self.batch_workers:
             self.batch_workers.remove(worker)
-            if self.batch_workers:
-                self.current_batch_worker = self.batch_workers[-1]
-                self.batch_card.setVisible(True)
-                self.batch_cancel_btn.setEnabled(True)
-            else:
-                self.current_batch_worker = None
-                self.batch_card.setVisible(False)
-                self.batch_cancel_btn.setEnabled(False)
+            self.current_batch_worker = self.batch_workers[-1] if self.batch_workers else None
 
     def _drain_queue(self):
         limit = self._get_max_concurrent()
@@ -231,7 +202,7 @@ class QueueView(QWidget):
                 self.pending_jobs.pop(idx)
                 item_card.set_cancelled()
                 worker.deleteLater()
-                self._refresh_clear_button()
+                self._refresh_cancel_button()
                 return
         if worker in self.active_workers:
             worker.cancel()
@@ -239,7 +210,7 @@ class QueueView(QWidget):
     def _on_worker_cancelled(self, worker: DownloadWorker, item_card: DownloadItemCard):
         item_card.set_cancelled()
         self._release_worker(worker)
-        self._refresh_clear_button()
+        self._refresh_cancel_button()
         self._drain_queue()
 
     def _on_retry_item(self, old_card: DownloadItemCard, url: str, info: Dict[str, Any], options: Dict[str, Any]):
@@ -252,7 +223,7 @@ class QueueView(QWidget):
     def _on_worker_error(self, worker: DownloadWorker, item_card: DownloadItemCard, err: str):
         self._release_worker(worker)
         item_card.set_error(err)
-        self._refresh_clear_button()
+        self._refresh_cancel_button()
         self._drain_queue()
 
         win = self.window()
@@ -267,22 +238,21 @@ class QueueView(QWidget):
         )
 
     def _on_cancel_batch(self):
-        if self.current_batch_worker:
+        if self.current_batch_worker is not None:
             self.current_batch_worker.cancel()
-            self.batch_status_label.setText("⏹️ Descarga de lista/canal detenida por el usuario")
-            self.batch_status_label.setStyleSheet("color: #D83B01; font-weight: bold;")
-            self.batch_cancel_btn.setEnabled(False)
-
-    def _on_batch_progress(self, current: int, total: int, current_title: str):
-        if total > 0:
-            pct = int((current / total) * 100)
-            self.batch_progress_bar.setValue(pct)
-            self.batch_status_label.setText(f"[{current}/{total}] {current_title}")
+        else:
+            for worker, item_card, _t, _b in list(self.pending_jobs):
+                item_card.set_cancelled()
+                worker.deleteLater()
+            self.pending_jobs.clear()
+            for worker in list(self.active_workers):
+                worker.cancel()
+        self._refresh_cancel_button()
 
     def _on_download_finished(self, worker: DownloadWorker, item_card: DownloadItemCard, title: str, dir_path: str):
         item_card.set_completed(item_card.last_filepath or dir_path)
         self._release_worker(worker)
-        self._refresh_clear_button()
+        self._refresh_cancel_button()
         self._drain_queue()
         self.download_finished.emit()
 
@@ -309,7 +279,7 @@ class QueueView(QWidget):
         if not self.item_cards:
             self.scroll.setVisible(False)
             self.empty_card.setVisible(True)
-        self._refresh_clear_button()
+        self._refresh_cancel_button()
 
     def has_active_or_pending(self) -> int:
         running = sum(1 for w in self.active_workers if w.isRunning())

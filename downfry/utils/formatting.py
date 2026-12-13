@@ -143,7 +143,7 @@ def parse_iso_date(date_str: Optional[str]) -> tuple[str, str, str]:
     return default_iso, default_year, default_month
 
 
-def compute_ratelimit_bytes(value: Union[float, int, str, None], unit: str = "MB/s") -> Optional[int]:
+def compute_ratelimit_bytes(value: Union[float, int, str, None], unit: str = "kbps") -> Optional[int]:
     """Calcula el límite de velocidad en bytes/s para yt-dlp según el valor y unidad elegida."""
     if value is None:
         return None
@@ -155,14 +155,16 @@ def compute_ratelimit_bytes(value: Union[float, int, str, None], unit: str = "MB
     if val <= 0:
         return None
 
-    unit_upper = (unit or "MB/s").strip().upper()
-    if unit_upper in ("KB/S", "KB"):
+    unit_upper = (unit or "kbps").strip().upper()
+    if unit_upper in ("KBPS", "KBIT/S"):
+        return max(1, int((val * 1000) / 8))
+    elif unit_upper in ("KB/S", "KB"):
         return int(val * 1000)
     elif unit_upper in ("KIB/S", "KIB"):
         return int(val * 1024)
     elif unit_upper in ("MIB/S", "MIB"):
         return int(val * 1024 * 1024)
-    else:  # Por defecto MB/s (1000 * 1000)
+    else:  # MB/s (1000 * 1000)
         return int(val * 1000 * 1000)
 
 

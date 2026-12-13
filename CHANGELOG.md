@@ -2,6 +2,35 @@
 
 Todos los cambios notables de **Downfry** se documentan en este archivo.
 
+## [1.1] - 2026-12-12
+
+### Novedades y Mejoras
+- **Minimizado inteligente a la bandeja del sistema (`^` de Windows)**:
+  - Al cerrar la ventana mientras hay descargas activas, Downfry se oculta en la bandeja del sistema sin detener el proceso y notifica de forma nativa cuando finalizan todas las descargas.
+  - Menú contextual en el ícono de bandeja con **Abrir Downfry** y **Salir y detener descargas**, además de restauración con clic o doble clic.
+- **Filtro por rango de fechas en Playlists y Canales**:
+  - Selector de periodo (`Todo`, `Última semana`, `Último mes`, `Último año` y `Personalizado` con calendarios `Desde` / `Hasta`) disponible exclusivamente para playlists y canales.
+  - Búsqueda binaria `O(log N)` con atajo `O(1)` para pestañas fuera de rango y consulta ligera de fechas por HTML en canales grandes, evitando recorrer miles de videos uno por uno.
+  - Pre-consulta paralela de fechas en playlists.
+- **Descargas paralelas reales dentro de listas y canales (hasta 10 simultáneas)**:
+  - Ejecución concurrente real con `ThreadPoolExecutor` dentro de playlists y canales (ampliado el máximo de `5` a `10` descargas simultáneas).
+  - Nueva interfaz de sub-tarjetas en árbol estilo hilos dentro de cada colección, mostrando título, barra, porcentaje, velocidad, ETA, peso y estado de FFmpeg de forma independiente por video.
+  - Vista **Descargas en Curso** simplificada: eliminado el panel redundante de colección y reubicado el botón **Cancelar descarga** en la cabecera superior.
+- **Audio nativo inteligente (`M4A` por defecto) y bitrates reales de YouTube**:
+  - `M4A` pasa a ser el formato predeterminado (orden: `M4A`, `MP3`, `OPUS`, `FLAC`, `WAV`).
+  - Para `M4A`, `OPUS`, `FLAC` y `WAV` se oculta el selector de calidad y se copia el stream nativo (`preferredquality="0"`) sin recodificar con FFmpeg, reduciendo drásticamente el peso y el uso de CPU.
+  - Para `MP3` se ajustan las calidades a estándares reales de YouTube (`192`, `160`, `128`, `96`, `64 kbps`, con `128 kbps` por defecto).
+  - Detección del bitrate real (`abr`) en la etiqueta de nombre de archivo cuando se usa copia nativa.
+- **Límite de velocidad fijo en kilobits por segundo (`kbps`)**:
+  - Unidad fija en **`kbps`** (por ejemplo `24000 kbps = 3 MB/s`) tanto en Configuración como en Opciones de Descarga, sin selector de unidades y con migración automática de configuraciones previas en `config.json`.
+
+### Correcciones y Estabilidad
+- **Manejo limpio de videos protegidos con DRM y exclusivos para miembros**: detección de metadatos (`subscriber_only`, `premium_only`, `needs_auth`) y mensajes de error de YouTube tanto en inglés como en español, omitiéndolos sin ensuciar la cola ni detener el lote.
+- **Mensajes de estado precisos en audio**: corregido el aviso de FFmpeg para indicar conversión/procesamiento de audio en lugar de unión de video.
+- **Búsqueda binaria resiliente ante huecos sin fecha**: si un canal tiene videos sin fecha o solo para miembros en la frontera del rango, se conservan los límites ya acotados en lugar de volver a escanear toda la pestaña.
+- **Seguridad entre hilos en `.temp`**: añadido bloqueo `_TEMP_DIR_LOCK` en creación y limpieza de carpetas temporales para evitar errores `[WinError 183]` en Windows con hasta 10 descargas simultáneas.
+- **Suite de pruebas ampliada a 92 tests unitarios** (incluyendo nuevo módulo `tests/test_tray.py`).
+
 ## [1.0] - 2026-12-09
 
 ### Novedades y Mejoras

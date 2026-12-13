@@ -1,6 +1,6 @@
 from typing import Dict, Any
 from pathlib import Path
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QDate
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -19,6 +19,7 @@ from qfluentwidgets import (
     LineEdit,
     PushButton,
     CardWidget,
+    CalendarPicker,
     FluentIcon as FIF,
 )
 from downfry.config import config_manager
@@ -121,30 +122,39 @@ class DownloadOptionsDialog(MessageBoxBase):
         format_box = QHBoxLayout()
         fmt_label = BodyLabel("Formato:", audio_page)
         self.audio_format_combo = ComboBox(audio_page)
-        for fmt in ["mp3", "m4a", "opus", "flac", "wav"]:
+        for fmt in ["m4a", "mp3", "opus", "flac", "wav"]:
             self.audio_format_combo.addItem(fmt.upper(), userData=fmt)
-        def_fmt = config_manager.get("default_audio_format", "mp3")
+        def_fmt = config_manager.get("default_audio_format", "m4a")
         idx_fmt = self.audio_format_combo.findData(def_fmt)
+        if idx_fmt < 0:
+            idx_fmt = self.audio_format_combo.findData("m4a")
         if idx_fmt >= 0:
             self.audio_format_combo.setCurrentIndex(idx_fmt)
+        self.audio_format_combo.currentIndexChanged.connect(self._on_audio_format_changed)
         format_box.addWidget(fmt_label)
         format_box.addWidget(self.audio_format_combo, stretch=1)
         a_layout.addLayout(format_box)
 
-        bitrate_box = QHBoxLayout()
-        bit_label = BodyLabel("Calidad de audio:", audio_page)
-        self.audio_bitrate_combo = ComboBox(audio_page)
-        self.audio_bitrate_combo.addItem("320 kbps", userData="320")
-        self.audio_bitrate_combo.addItem("256 kbps", userData="256")
+        self.audio_bitrate_widget = QWidget(audio_page)
+        bitrate_box = QHBoxLayout(self.audio_bitrate_widget)
+        bitrate_box.setContentsMargins(0, 0, 0, 0)
+        bit_label = BodyLabel("Calidad de audio:", self.audio_bitrate_widget)
+        self.audio_bitrate_combo = ComboBox(self.audio_bitrate_widget)
         self.audio_bitrate_combo.addItem("192 kbps", userData="192")
+        self.audio_bitrate_combo.addItem("160 kbps", userData="160")
         self.audio_bitrate_combo.addItem("128 kbps", userData="128")
-        def_bit = config_manager.get("default_audio_bitrate", "320")
+        self.audio_bitrate_combo.addItem("96 kbps", userData="96")
+        self.audio_bitrate_combo.addItem("64 kbps", userData="64")
+        def_bit = str(config_manager.get("default_audio_bitrate", "128"))
         idx_bit = self.audio_bitrate_combo.findData(def_bit)
+        if idx_bit < 0:
+            idx_bit = self.audio_bitrate_combo.findData("128")
         if idx_bit >= 0:
             self.audio_bitrate_combo.setCurrentIndex(idx_bit)
         bitrate_box.addWidget(bit_label)
         bitrate_box.addWidget(self.audio_bitrate_combo, stretch=1)
-        a_layout.addLayout(bitrate_box)
+        a_layout.addWidget(self.audio_bitrate_widget)
+        self.audio_bitrate_widget.setVisible(self.audio_format_combo.currentData() == "mp3")
 
         self.stack.addWidget(audio_page)
         self.viewLayout.addWidget(self.stack)
@@ -155,20 +165,20 @@ class DownloadOptionsDialog(MessageBoxBase):
         self.speed_val_input.setPlaceholderText("0")
         self.speed_val_input.setFixedWidth(120)
         curr_spd = config_manager.get("speed_limit_value", 0)
-        self.speed_val_input.setText(str(curr_spd) if curr_spd else "")
+        if curr_spd:
+            try:
+                spd_num = float(curr_spd)
+                spd_txt = str(int(round(spd_num))) if abs(spd_num - round(spd_num)) < 1e-6 else str(spd_num)
+            except (ValueError, TypeError):
+                spd_txt = ""
+            self.speed_val_input.setText(spd_txt)
 
-        self.speed_unit_combo = ComboBox(self)
-        self.speed_unit_combo.setFixedWidth(100)
-        for u in ["KB/s", "MB/s", "KiB/s", "MiB/s"]:
-            self.speed_unit_combo.addItem(u, userData=u)
-        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
-        idx_u = self.speed_unit_combo.findData(curr_unit)
-        if idx_u >= 0:
-            self.speed_unit_combo.setCurrentIndex(idx_u)
+        self.speed_unit_label = BodyLabel("kbps", self)
+        self.speed_unit_label.setStyleSheet("color: #888888;")
 
         speed_box.addWidget(speed_lbl)
         speed_box.addWidget(self.speed_val_input)
-        speed_box.addWidget(self.speed_unit_combo)
+        speed_box.addWidget(self.speed_unit_label)
         speed_box.addStretch()
         self.viewLayout.addLayout(speed_box)
 
@@ -229,6 +239,57 @@ class DownloadOptionsDialog(MessageBoxBase):
 
             self.viewLayout.addWidget(channel_card)
 
+        # Filtro por rango de fechas (visible solo en playlist, canal o video con alcance de playlist)
+        self.date_filter_card = CardWidget(self)
+        df_layout = QVBoxLayout(self.date_filter_card)
+        df_layout.setContentsMargins(14, 10, 14, 10)
+        df_layout.setSpacing(8)
+
+        df_top_row = QHBoxLayout()
+        df_label = BodyLabel("Rango de fechas:", self.date_filter_card)
+        self.date_range_combo = ComboBox(self.date_filter_card)
+        self.date_range_combo.addItem("Todo", userData="all")
+        self.date_range_combo.addItem("Última semana", userData="7d")
+        self.date_range_combo.addItem("Último mes", userData="30d")
+        self.date_range_combo.addItem("Último año", userData="365d")
+        self.date_range_combo.addItem("Personalizado", userData="custom")
+        df_top_row.addWidget(df_label)
+        df_top_row.addWidget(self.date_range_combo, stretch=1)
+        df_layout.addLayout(df_top_row)
+
+        self.custom_date_widget = QWidget(self.date_filter_card)
+        cd_layout = QHBoxLayout(self.custom_date_widget)
+        cd_layout.setContentsMargins(0, 0, 0, 0)
+        cd_layout.setSpacing(8)
+
+        today = QDate.currentDate()
+        from_lbl = CaptionLabel("Desde:", self.custom_date_widget)
+        self.date_from_picker = CalendarPicker(self.custom_date_widget)
+        self.date_from_picker.setDateFormat("yyyy-MM-dd")
+        self.date_from_picker.setDate(today.addDays(-30))
+
+        to_lbl = CaptionLabel("Hasta:", self.custom_date_widget)
+        self.date_to_picker = CalendarPicker(self.custom_date_widget)
+        self.date_to_picker.setDateFormat("yyyy-MM-dd")
+        self.date_to_picker.setDate(today)
+
+        cd_layout.addWidget(from_lbl)
+        cd_layout.addWidget(self.date_from_picker, stretch=1)
+        cd_layout.addWidget(to_lbl)
+        cd_layout.addWidget(self.date_to_picker, stretch=1)
+        self.custom_date_widget.setVisible(False)
+        df_layout.addWidget(self.custom_date_widget)
+
+        self.date_warn_label = CaptionLabel(
+            "La fecha 'Desde' no puede ser posterior a 'Hasta'.",
+            self.date_filter_card,
+        )
+        self.date_warn_label.setStyleSheet("color: #D83B01; font-weight: bold;")
+        self.date_warn_label.setVisible(False)
+        df_layout.addWidget(self.date_warn_label)
+
+        self.viewLayout.addWidget(self.date_filter_card)
+
         # Carpeta de Destino
         dir_label = BodyLabel("Carpeta de destino:", self)
         self.viewLayout.addWidget(dir_label)
@@ -268,21 +329,71 @@ class DownloadOptionsDialog(MessageBoxBase):
 
         self.res_combo.currentIndexChanged.connect(self._update_estimated_size)
         self.audio_bitrate_combo.currentIndexChanged.connect(self._update_estimated_size)
+        self.date_range_combo.currentIndexChanged.connect(self._on_date_range_changed)
+        self.date_from_picker.dateChanged.connect(self._on_date_range_changed)
+        self.date_to_picker.dateChanged.connect(self._on_date_range_changed)
+        if self.playlist_scope_combo is not None:
+            self.playlist_scope_combo.currentIndexChanged.connect(self._on_playlist_scope_changed)
         if self.is_channel:
             self.ch_videos_check.stateChanged.connect(self._on_channel_tabs_changed)
             self.ch_shorts_check.stateChanged.connect(self._on_channel_tabs_changed)
             self.ch_lives_check.stateChanged.connect(self._on_channel_tabs_changed)
 
+        self._update_date_filter_visibility()
         self._update_estimated_size()
 
+    def _is_date_filter_applicable(self) -> bool:
+        if self.is_channel or self.is_playlist:
+            return True
+        if self.has_playlist and self.playlist_scope_combo is not None:
+            return self.playlist_scope_combo.currentData() == "playlist"
+        return False
+
+    def _is_date_range_valid(self) -> bool:
+        if not self._is_date_filter_applicable():
+            return True
+        if self.date_range_combo.currentData() != "custom":
+            return True
+        d_from = self.date_from_picker.getDate()
+        d_to = self.date_to_picker.getDate()
+        if not d_from.isValid() or not d_to.isValid():
+            return False
+        return d_from <= d_to
+
+    def _update_validation_state(self):
+        channel_valid = True
+        if self.is_channel:
+            channel_valid = (
+                self.ch_videos_check.isChecked()
+                or self.ch_shorts_check.isChecked()
+                or self.ch_lives_check.isChecked()
+            )
+            self.channel_warn_label.setVisible(not channel_valid)
+
+        date_applicable = self._is_date_filter_applicable()
+        is_custom = date_applicable and self.date_range_combo.currentData() == "custom"
+        self.custom_date_widget.setVisible(is_custom)
+
+        date_valid = self._is_date_range_valid()
+        self.date_warn_label.setVisible(is_custom and not date_valid)
+        self.yesButton.setEnabled(channel_valid and date_valid)
+
+    def _update_date_filter_visibility(self):
+        self.date_filter_card.setVisible(self._is_date_filter_applicable())
+        self._update_validation_state()
+        self.widget.adjustSize()
+        self.adjustSize()
+
+    def _on_playlist_scope_changed(self):
+        self._update_date_filter_visibility()
+
+    def _on_date_range_changed(self):
+        self._update_validation_state()
+        self.widget.adjustSize()
+        self.adjustSize()
+
     def _on_channel_tabs_changed(self):
-        any_selected = (
-            self.ch_videos_check.isChecked()
-            or self.ch_shorts_check.isChecked()
-            or self.ch_lives_check.isChecked()
-        )
-        self.yesButton.setEnabled(any_selected)
-        self.channel_warn_label.setVisible(not any_selected)
+        self._update_validation_state()
         self._update_estimated_size()
 
     def _update_estimated_size(self):
@@ -320,7 +431,7 @@ class DownloadOptionsDialog(MessageBoxBase):
 
         else:
             if mode == "audio":
-                bitrate = int(self.audio_bitrate_combo.currentData() or 320)
+                bitrate = int(self.audio_bitrate_combo.currentData() or 128)
                 total_bytes = int(duration * bitrate * 1000 / 8) if duration else est_sizes.get("audio", 5 * 1024 * 1024)
             else:
                 res_key = self.res_combo.currentData()
@@ -346,7 +457,7 @@ class DownloadOptionsDialog(MessageBoxBase):
 
     def _apply_quality_multiplier(self, base_bytes: int, mode: str) -> int:
         if mode == "audio":
-            bitrate = int(self.audio_bitrate_combo.currentData() or 320)
+            bitrate = int(self.audio_bitrate_combo.currentData() or 128)
             return int(base_bytes * (bitrate / 320.0) * 0.14)
         res_key = self.res_combo.currentData()
         if res_key == "720p":
@@ -358,6 +469,11 @@ class DownloadOptionsDialog(MessageBoxBase):
         if res_key in ("1440p", "2160p"):
             return int(base_bytes * 1.7)
         return base_bytes
+
+    def _on_audio_format_changed(self, _idx: int):
+        is_mp3 = self.audio_format_combo.currentData() == "mp3"
+        self.audio_bitrate_widget.setVisible(is_mp3)
+        self._update_estimated_size()
 
     def _on_mode_changed(self, item_key: str):
         self.current_mode = str(item_key)
@@ -391,16 +507,17 @@ class DownloadOptionsDialog(MessageBoxBase):
                 sp_val = 0
         except ValueError:
             sp_val = 0
-        sp_unit = self.speed_unit_combo.currentData() or "MB/s"
+        sp_val = int(round(sp_val)) if abs(sp_val - round(sp_val)) < 1e-6 else sp_val
         options["speed_limit_value"] = sp_val
-        options["speed_limit_unit"] = sp_unit
+        options["speed_limit_unit"] = "kbps"
 
         if mode == "video":
             options["quality"] = self.res_combo.currentData() or "best"
             options["embed_subtitles"] = True
         else:
-            options["audio_format"] = self.audio_format_combo.currentData() or "mp3"
-            options["audio_bitrate"] = self.audio_bitrate_combo.currentData() or "320"
+            audio_fmt = self.audio_format_combo.currentData() or "m4a"
+            options["audio_format"] = audio_fmt
+            options["audio_bitrate"] = (self.audio_bitrate_combo.currentData() or "128") if audio_fmt == "mp3" else "0"
             options["embed_subtitles"] = False
 
         if self.is_channel:
@@ -412,6 +529,29 @@ class DownloadOptionsDialog(MessageBoxBase):
             options["include_shorts"] = True
             options["include_lives"] = True
 
+        preset = self.date_range_combo.currentData() or "all"
+        if self._is_date_filter_applicable() and preset != "all":
+            today = QDate.currentDate()
+            if preset == "7d":
+                date_from = today.addDays(-7).toString("yyyy-MM-dd")
+                date_to = today.toString("yyyy-MM-dd")
+            elif preset == "30d":
+                date_from = today.addDays(-30).toString("yyyy-MM-dd")
+                date_to = today.toString("yyyy-MM-dd")
+            elif preset == "365d":
+                date_from = today.addDays(-365).toString("yyyy-MM-dd")
+                date_to = today.toString("yyyy-MM-dd")
+            else:
+                date_from = self.date_from_picker.getDate().toString("yyyy-MM-dd")
+                date_to = self.date_to_picker.getDate().toString("yyyy-MM-dd")
+            options["date_range_preset"] = preset
+            options["date_from"] = date_from
+            options["date_to"] = date_to
+        else:
+            options["date_range_preset"] = "all"
+            options["date_from"] = None
+            options["date_to"] = None
+
         return options
 
     def save_preferences(self, options: Dict[str, Any]):
@@ -421,13 +561,15 @@ class DownloadOptionsDialog(MessageBoxBase):
         config_manager.set("embed_chapters", True)
         config_manager.set("embed_metadata", True)
         config_manager.set("speed_limit_value", options.get("speed_limit_value", 0))
-        config_manager.set("speed_limit_unit", options.get("speed_limit_unit", "MB/s"))
+        config_manager.set("speed_limit_unit", "kbps")
 
         if options.get("mode") == "video":
             config_manager.set("default_video_quality", options.get("quality", "best"))
         else:
-            config_manager.set("default_audio_format", options.get("audio_format", "mp3"))
-            config_manager.set("default_audio_bitrate", options.get("audio_bitrate", "320"))
+            audio_fmt = options.get("audio_format", "m4a")
+            config_manager.set("default_audio_format", audio_fmt)
+            if audio_fmt == "mp3":
+                config_manager.set("default_audio_bitrate", options.get("audio_bitrate", "128"))
 
         if self.is_channel:
             config_manager.set("channel_download_videos", options.get("include_videos", True))

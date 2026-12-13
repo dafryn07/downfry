@@ -10,6 +10,8 @@ from downfry.core.download_engine import (
     clone_ydl_opts,
     detect_actual_quality_tag,
     ensure_hidden_temp_dir,
+    evaluate_date_filter,
+    extract_entry_date,
     is_item_already_on_disk,
     locate_ffmpeg,
     purge_temp_dir,
@@ -26,6 +28,8 @@ __all__ = [
     "DownloadEngine",
     "locate_ffmpeg",
     "detect_actual_quality_tag",
+    "extract_entry_date",
+    "evaluate_date_filter",
 ]
 
 
@@ -36,6 +40,7 @@ class DownloadWorker(QThread):
     status_changed = pyqtSignal(str)
     task_started = pyqtSignal(str, str)
     batch_progress = pyqtSignal(int, int, str)
+    subitem_updated = pyqtSignal(str, str, float, str, str)
     item_completed = pyqtSignal(str)
     all_completed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
@@ -47,8 +52,8 @@ class DownloadWorker(QThread):
         target_dir: str,
         mode: str = "video",
         quality: str = "best",
-        audio_format: str = "mp3",
-        audio_bitrate: str = "320",
+        audio_format: str = "m4a",
+        audio_bitrate: str = "128",
         embed_subtitles: bool = True,
         embed_thumbnail: bool = True,
         include_videos: bool = True,
@@ -60,6 +65,8 @@ class DownloadWorker(QThread):
         preserve_publish_date: Optional[bool] = None,
         speed_limit_value: Optional[float] = None,
         speed_limit_unit: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -97,11 +104,14 @@ class DownloadWorker(QThread):
             preserve_publish_date=preserve_publish_date,
             speed_limit_value=speed_limit_value,
             speed_limit_unit=speed_limit_unit,
+            date_from=date_from,
+            date_to=date_to,
             worker_id=self._worker_id,
             on_progress=self.progress_changed.emit,
             on_status=self.status_changed.emit,
             on_task_started=self.task_started.emit,
             on_batch_progress=self.batch_progress.emit,
+            on_subitem_update=self.subitem_updated.emit,
             on_item_completed=self.item_completed.emit,
             on_all_completed=self.all_completed.emit,
             is_cancelled=lambda: self._is_cancelled,
@@ -112,6 +122,8 @@ class DownloadWorker(QThread):
             build_ydl_opts_fn=self._build_ydl_opts,
             record_history_fn=self._record_history,
         )
+        self.date_from = self.engine.date_from
+        self.date_to = self.engine.date_to
 
     @property
     def _last_downloaded_file(self) -> Optional[str]:
@@ -198,6 +210,8 @@ class DownloadWorker(QThread):
         home_dir: Optional[Path] = None,
         media_info: Optional[Dict[str, Any]] = None,
         media_url: Optional[str] = None,
+        progress_hooks: Optional[List[Any]] = None,
+        postprocessor_hooks: Optional[List[Any]] = None,
     ) -> Dict[str, Any]:
         return self.engine.build_ydl_opts(
             outtmpl,
@@ -206,8 +220,8 @@ class DownloadWorker(QThread):
             home_dir=home_dir,
             media_info=media_info,
             media_url=media_url,
-            progress_hooks=[self._progress_hook],
-            postprocessor_hooks=[self._postprocessor_hook],
+            progress_hooks=progress_hooks if progress_hooks is not None else [self._progress_hook],
+            postprocessor_hooks=postprocessor_hooks if postprocessor_hooks is not None else [self._postprocessor_hook],
         )
 
     def _record_history(

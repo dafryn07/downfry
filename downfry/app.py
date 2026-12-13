@@ -28,6 +28,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Downfry")
     app.setOrganizationName("Downfry")
+    app.setQuitOnLastWindowClosed(False)
 
     from PyQt6.QtGui import QIcon
     from downfry.config import get_resource_path

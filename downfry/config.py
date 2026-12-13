@@ -20,15 +20,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "download_dir": str(DEFAULT_DOWNLOAD_DIR),
     "default_format_mode": "video",  # "video" o "audio"
     "default_video_quality": "best",  # "best", "1080p", "720p", "480p", "360p", etc.
-    "default_audio_format": "mp3",  # "mp3", "m4a", "opus", "flac", "wav"
-    "default_audio_bitrate": "320",  # "320", "256", "192", "128"
+    "default_audio_format": "m4a",  # "m4a", "mp3", "opus", "flac", "wav"
+    "default_audio_bitrate": "128",  # "192", "160", "128", "96", "64" (solo aplica a MP3)
     "embed_subtitles": True,
     "embed_thumbnail": True,
     "embed_metadata": True,
     "embed_chapters": True,
     "preserve_publish_date": True,
     "speed_limit_value": 0,
-    "speed_limit_unit": "MB/s",
+    "speed_limit_unit": "kbps",
     "theme": "Auto",  # "Auto", "Dark", "Light"
     "channel_download_videos": True,
     "channel_download_shorts": True,
@@ -36,7 +36,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "use_archive": True,
     "check_duplicates": True,
     "recycle_bin_retention": "7d",  # "24h", "3d", "7d", "14d", "30d", "60d", "90d", "never"
-    "max_concurrent_downloads": 1,  # 1 (secuencial) a 5 simultáneas
+    "max_concurrent_downloads": 1,  # 1 (secuencial) a 10 simultáneas
     "filename_template": "{title} [{quality}] - {channel}",
 }
 
@@ -68,6 +68,14 @@ class ConfigManager:
                     if isinstance(data, dict):
                         data.pop("browser_cookies", None)
                         cfg.update(data)
+                        if str(cfg.get("default_audio_bitrate", "128")) not in ("192", "160", "128", "96", "64"):
+                            cfg["default_audio_bitrate"] = "128"
+                        raw_unit = str(cfg.get("speed_limit_unit") or "kbps").strip().lower()
+                        if raw_unit != "kbps":
+                            from downfry.utils.formatting import compute_ratelimit_bytes
+                            bps = compute_ratelimit_bytes(cfg.get("speed_limit_value", 0), raw_unit)
+                            cfg["speed_limit_value"] = int(round((bps * 8) / 1000)) if bps else 0
+                            cfg["speed_limit_unit"] = "kbps"
                         cfg["embed_metadata"] = True
                         cfg["embed_chapters"] = True
                         return cfg

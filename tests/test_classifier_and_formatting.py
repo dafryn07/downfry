@@ -62,6 +62,8 @@ class TestClassifierAndFormatting(IsolatedConfigTestCase):
         self.assertEqual(compute_ratelimit_bytes(500, "KB/s"), 500 * 1000)
         self.assertEqual(compute_ratelimit_bytes(2, "MiB/s"), 2 * 1024 * 1024)
         self.assertEqual(compute_ratelimit_bytes(256, "KiB/s"), 256 * 1024)
+        self.assertEqual(compute_ratelimit_bytes(24000, "kbps"), 3_000_000)
+        self.assertEqual(compute_ratelimit_bytes(24000), 3_000_000)
 
     def test_private_system_playlist_classification(self):
         t_wl, meta_wl = classify_youtube_url("https://www.youtube.com/playlist?list=WL")

@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    BodyLabel,
     BreadcrumbBar,
     CaptionLabel,
     CardWidget,
@@ -370,21 +371,14 @@ class SettingsView(QWidget):
         self.speed_input.setPlaceholderText("0")
         self.speed_input.setFixedWidth(120)
         curr_spd = config_manager.get("speed_limit_value", 0)
-        self.speed_input.setText(str(curr_spd) if curr_spd else "")
+        self.speed_input.setText(self._format_speed_value(curr_spd))
         self.speed_input.editingFinished.connect(self._on_speed_limit_finished)
 
-        self.speed_unit_combo = ComboBox(speed_card)
-        self.speed_unit_combo.setFixedWidth(100)
-        for u in ["KB/s", "MB/s", "KiB/s", "MiB/s"]:
-            self.speed_unit_combo.addItem(u, userData=u)
-        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
-        idx_u = self.speed_unit_combo.findData(curr_unit)
-        if idx_u >= 0:
-            self.speed_unit_combo.setCurrentIndex(idx_u)
-        self.speed_unit_combo.currentIndexChanged.connect(self._on_speed_unit_changed)
+        self.speed_unit_label = BodyLabel("kbps", speed_card)
+        self.speed_unit_label.setStyleSheet("color: #888888;")
 
         speed_box.addWidget(self.speed_input)
-        speed_box.addWidget(self.speed_unit_combo)
+        speed_box.addWidget(self.speed_unit_label)
         sc_layout.addLayout(speed_box)
         layout.addWidget(speed_card)
 
@@ -406,10 +400,10 @@ class SettingsView(QWidget):
 
         self.concurrent_combo = ComboBox(conc_card)
         self.concurrent_combo.setFixedWidth(100)
-        for n in range(1, 6):
+        for n in range(1, 11):
             self.concurrent_combo.addItem(str(n), userData=n)
         curr_conc = int(config_manager.get("max_concurrent_downloads", 1) or 1)
-        idx_c = self.concurrent_combo.findData(max(1, min(5, curr_conc)))
+        idx_c = self.concurrent_combo.findData(max(1, min(10, curr_conc)))
         if idx_c >= 0:
             self.concurrent_combo.setCurrentIndex(idx_c)
         self.concurrent_combo.currentIndexChanged.connect(self._on_concurrent_changed)
@@ -502,6 +496,16 @@ class SettingsView(QWidget):
         logs_dir.mkdir(parents=True, exist_ok=True)
         open_in_explorer(str(logs_dir))
 
+    @staticmethod
+    def _format_speed_value(val) -> str:
+        try:
+            num = float(val or 0)
+        except (ValueError, TypeError):
+            return ""
+        if num <= 0:
+            return ""
+        return str(int(round(num))) if abs(num - round(num)) < 1e-6 else str(num)
+
     def _on_speed_limit_changed(self, text: str):
         try:
             val = float(text.strip().replace(",", ".")) if text.strip() else 0
@@ -509,11 +513,9 @@ class SettingsView(QWidget):
                 val = 0
         except ValueError:
             val = 0
-        config_manager.set("speed_limit_value", val)
-
-    def _on_speed_unit_changed(self, idx: int):
-        val = self.speed_unit_combo.currentData()
-        config_manager.set("speed_limit_unit", val)
+        stored = int(round(val)) if abs(val - round(val)) < 1e-6 else val
+        config_manager.set("speed_limit_value", stored)
+        config_manager.set("speed_limit_unit", "kbps")
 
     def _on_browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta de descargas", self.dir_input.text())
@@ -606,17 +608,10 @@ class SettingsView(QWidget):
     def refresh_speed_limit(self):
         """Sincroniza el límite de velocidad en Configuración desde config_manager sin disparar alertas."""
         curr_spd = config_manager.get("speed_limit_value", 0)
-        curr_unit = config_manager.get("speed_limit_unit", "MB/s")
 
         self.speed_input.blockSignals(True)
-        self.speed_input.setText(str(curr_spd) if curr_spd else "")
+        self.speed_input.setText(self._format_speed_value(curr_spd))
         self.speed_input.blockSignals(False)
-
-        self.speed_unit_combo.blockSignals(True)
-        idx_u = self.speed_unit_combo.findData(curr_unit)
-        if idx_u >= 0:
-            self.speed_unit_combo.setCurrentIndex(idx_u)
-        self.speed_unit_combo.blockSignals(False)
 
     def refresh_trash_stats(self):
         from downfry.core.recycle_bin import RecycleBinManager
