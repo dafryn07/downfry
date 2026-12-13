@@ -111,12 +111,30 @@ jobs:
             }
           }
 
+      - name: Extract Release Notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag -replace '^v', ''
+          $escaped = [regex]::Escape($ver)
+          $content = Get-Content -Path "CHANGELOG.md" -Raw -Encoding utf8
+          $pattern = "(?ms)^##\s+\[$escaped\][^\r\n]*\r?\n(.*?)(?=^##\s+\[|\z)"
+          $match = [regex]::Match($content, $pattern)
+          if ($match.Success) {
+            $notes = $match.Groups[1].Value.Trim()
+          } else {
+            $notes = "Downfry $tag"
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Set-Content -Path "dist/release_notes.md" -Value $notes -Encoding utf8
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/Downfry-*.zip
             dist/SHA256SUMS.txt
+          body_path: dist/release_notes.md
           draft: false
           prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
